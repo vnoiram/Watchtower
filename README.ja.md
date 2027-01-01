@@ -181,3 +181,5 @@ Set-ExecutionPolicy -Scope Process Bypass
 python -m compileall api worker scripts tests
 python -m pytest
 ```
+
+CI (`.github/workflows/ci.yml`) は Windows agent を Windows PowerShell 5.1 と PowerShell 7 でもテストします。更新の適用や再起動は行いません。

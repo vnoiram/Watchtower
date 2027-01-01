@@ -1,8 +1,10 @@
 """Runs the Pester tests of the Windows agent, including its contract with the real API.
 
-Skipped without PowerShell and Pester 5. WATCHTOWER_PWSH may name another way to start pwsh, for
-example "docker exec <container> pwsh" for a container that sees the repository under the same path
-and shares the host network.
+Skipped without PowerShell and Pester 5, unless WATCHTOWER_REQUIRE_PESTER is set, which turns that
+into a failure. WATCHTOWER_PESTER_VERSION picks one installed version of Pester. WATCHTOWER_PWSH may
+name another way to start PowerShell: "powershell" for Windows PowerShell 5.1, or for example
+"docker exec <container> pwsh" for a container that sees the repository under the same path and
+shares the host network.
 """
 
 import json
@@ -32,6 +34,7 @@ PWSH = shlex.split(os.environ.get("WATCHTOWER_PWSH", "")) or [
     path for path in [shutil.which("pwsh")] if path
 ]
 ADMIN_TOKEN = "contract-admin-secret"
+PESTER_VERSION = os.environ.get("WATCHTOWER_PESTER_VERSION", "")
 
 
 def run_pwsh(command, timeout=600):
@@ -39,23 +42,29 @@ def run_pwsh(command, timeout=600):
         [*PWSH, "-NoProfile", "-NonInteractive", "-Command", command],
         capture_output=True,
         text=True,
+        # Windows PowerShell writes in the console code page.
+        errors="replace",
         timeout=timeout,
     )
 
 
 @pytest.fixture(scope="module", autouse=True)
 def require_pester():
+    unavailable = pytest.fail if os.environ.get("WATCHTOWER_REQUIRE_PESTER") else pytest.skip
     if not PWSH:
-        pytest.skip("pwsh is not available")
-    probe = (
-        "if (-not (Get-Module -ListAvailable Pester | ? Version -ge ([version]'5.0'))) { exit 3 }"
+        unavailable("pwsh is not available")
+    wanted = (
+        f"$_.Version -eq '{PESTER_VERSION}'" if PESTER_VERSION else "$_.Version -ge [version]'5.0'"
     )
+    probe = f"if (-not (Get-Module -ListAvailable Pester | ? {{ {wanted} }})) {{ exit 3 }}"
     if run_pwsh(probe).returncode != 0:
-        pytest.skip("Pester 5 is not available")
+        unavailable("Pester 5 is not available")
 
 
 def run_pester(path, variables=None):
     assignments = "".join(f"$env:{key} = '{value}'; " for key, value in (variables or {}).items())
+    if PESTER_VERSION:
+        assignments += f"Import-Module Pester -RequiredVersion '{PESTER_VERSION}' -EA Stop; "
     result = run_pwsh(
         f"{assignments}$c = New-PesterConfiguration; $c.Run.Path = '{path}'; "
         "$c.Run.Exit = $true; $c.Output.Verbosity = 'Normal'; Invoke-Pester -Configuration $c"
