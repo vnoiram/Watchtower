@@ -36,11 +36,11 @@ def get_principal(
     tokens = settings.parsed_api_tokens()
     if tokens:
         for candidate, (actor, role) in tokens.items():
-            if secrets.compare_digest(token, candidate):
+            if secrets.compare_digest(token.encode(), candidate.encode()):
                 return Principal(actor=actor, role=role)
         raise problem(401, "Unauthorized", "Missing or invalid bearer token")
 
-    if secrets.compare_digest(token, settings.api_token):
+    if secrets.compare_digest(token.encode(), settings.api_token.encode()):
         return Principal(actor="api-token", role=settings.api_default_role)
     raise problem(401, "Unauthorized", "Missing or invalid bearer token")
 

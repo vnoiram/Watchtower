@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from api.app import models, schemas
 from api.app.database import get_db
 from api.app.deps import Principal, get_principal, require_role
-from api.app.pagination import apply_cursor, encode_cursor
+from api.app.pagination import apply_cursor, split_page
 from api.app.services.audit import audit
 
 router = APIRouter(prefix="/applications", tags=["applications"])
@@ -35,11 +35,7 @@ def list_applications(
 ):
     stmt = apply_cursor(select(models.Application), models.Application, cursor, limit)
     rows = list(db.execute(stmt).scalars())
-    next_cursor = None
-    if len(rows) > limit:
-        last = rows[limit - 1]
-        next_cursor = encode_cursor(last.created_at, last.id)
-        rows = rows[:limit]
+    rows, next_cursor = split_page(rows, limit)
     latest_scans = {}
     if rows:
         app_ids = [row.id for row in rows]

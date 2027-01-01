@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from api.app.models import Severity
@@ -70,41 +71,107 @@ def normalize_purl(ecosystem: str | None, name: str, version: str | None) -> str
         "java": "maven",
         "cargo": "cargo",
         "rust": "cargo",
+        "crates.io": "cargo",
+        "packagist": "composer",
+        "rubygems": "gem",
     }.get((ecosystem or "").lower(), (ecosystem or "generic").lower())
+    if package_type == "maven":
+        name = name.replace(":", "/", 1)
     base = f"pkg:{package_type}/{name}"
     return f"{base}@{version}" if version else base
 
 
+def _severity_from_cvss_score(value: object) -> Severity:
+    try:
+        score = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return Severity.unknown
+    if score >= 9:
+        return Severity.critical
+    if score >= 7:
+        return Severity.high
+    if score >= 4:
+        return Severity.medium
+    if score > 0:
+        return Severity.low
+    return Severity.unknown
+
+
+def _osv_severity(vuln: dict, groups: list[dict]) -> Severity:
+    for group in groups:
+        if vuln.get("id") in (group.get("ids") or []):
+            severity = _severity_from_cvss_score(group.get("max_severity"))
+            if severity != Severity.unknown:
+                return severity
+    severity = normalize_severity((vuln.get("database_specific") or {}).get("severity"))
+    if severity != Severity.unknown:
+        return severity
+    return merge_severity(*(entry.get("score") for entry in vuln.get("severity") or []))
+
+
+def _osv_package_key(name: str, ecosystem: str | None) -> str:
+    if (ecosystem or "").lower() == "pypi":
+        return re.sub(r"[-_.]+", "-", name).lower()
+    return name
+
+
+def _osv_fixed_version(vuln: dict, name: str, ecosystem: str | None) -> str | None:
+    key = _osv_package_key(name, ecosystem)
+    for affected in vuln.get("affected") or []:
+        affected_name = (affected.get("package") or {}).get("name")
+        # An entry without a package block cannot refer to anything but this package.
+        if affected_name and _osv_package_key(affected_name, ecosystem) != key:
+            continue
+        for rng in affected.get("ranges") or []:
+            # GIT ranges report commit hashes, not package versions.
+            if rng.get("type") == "GIT":
+                continue
+            for event in rng.get("events") or []:
+                if event.get("fixed"):
+                    return event["fixed"]
+    return None
+
+
+def _osv_purl(ecosystem: str | None, name: str, version: str | None) -> str:
+    # Match the spelling trivy/grype/syft use, so one package maps to one component.
+    kind = (ecosystem or "").lower()
+    if kind == "pypi":
+        name = name.lower().replace("_", "-")
+    elif kind == "npm" and name.startswith("@"):
+        name = "%40" + name[1:]
+    elif kind == "go" and version and version[0].isdigit() and name != "stdlib":
+        version = f"v{version}"
+    return normalize_purl(ecosystem, name, version)
+
+
 def normalize_osv_results(payload: dict) -> list[NormalizedFinding]:
     findings: list[NormalizedFinding] = []
-    for result in payload.get("results", []):
-        package = result.get("package", {})
-        name = package.get("name") or "unknown"
-        ecosystem = package.get("ecosystem")
-        version = package.get("version")
-        for vuln in result.get("vulnerabilities", []):
-            severity = merge_severity(*(entry.get("score") for entry in vuln.get("severity", [])))
-            fixed = None
-            for affected in vuln.get("affected", []):
-                for rng in affected.get("ranges", []):
-                    for event in rng.get("events", []):
-                        fixed = fixed or event.get("fixed")
-            findings.append(
-                NormalizedFinding(
-                    source="osv",
-                    vulnerability_id=vuln.get("id", "unknown"),
-                    package_name=name,
-                    package_version=version,
-                    ecosystem=ecosystem,
-                    purl=normalize_purl(ecosystem, name, version),
-                    severity=severity,
-                    fixed_version=fixed,
-                    title=vuln.get("summary"),
-                    references=tuple(
-                        ref.get("url") for ref in vuln.get("references", []) if ref.get("url")
-                    ),
+    for result in payload.get("results") or []:
+        # osv-scanner nests packages under each source; a flat entry is also accepted.
+        entries = result["packages"] if "packages" in result else [result]
+        for entry in entries or []:
+            package = entry.get("package") or {}
+            name = package.get("name") or "unknown"
+            ecosystem = package.get("ecosystem")
+            version = package.get("version")
+            groups = entry.get("groups") or []
+            for vuln in entry.get("vulnerabilities") or []:
+                findings.append(
+                    NormalizedFinding(
+                        source="osv",
+                        vulnerability_id=vuln.get("id", "unknown"),
+                        package_name=name,
+                        package_version=version,
+                        ecosystem=ecosystem,
+                        purl=_osv_purl(ecosystem, name, version),
+                        severity=_osv_severity(vuln, groups),
+                        fixed_version=_osv_fixed_version(vuln, name, ecosystem),
+                        title=vuln.get("summary"),
+                        references=tuple(
+                            ref.get("url") for ref in vuln.get("references") or [] if ref.get("url")
+                        ),
+                    )
                 )
-            )
     return findings
 
 

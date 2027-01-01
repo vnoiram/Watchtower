@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from api.app.models import Job, JobStatus, JobType
@@ -46,6 +46,39 @@ def lock_next_job(db: Session, worker_id: str) -> Job | None:
     job.attempts += 1
     db.flush()
     return job
+
+
+def reclaim_stale_jobs(db: Session, lease_seconds: int) -> int:
+    """Requeue (or fail) running jobs whose worker stopped renewing the lease."""
+    if lease_seconds <= 0:
+        return 0
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=lease_seconds)
+    stmt = (
+        select(Job)
+        .where(Job.status == JobStatus.running, Job.locked_at < cutoff)
+        .with_for_update(skip_locked=True)
+    )
+    jobs = list(db.scalars(stmt))
+    for job in jobs:
+        mark_job_failed(
+            job, f"job lease expired after {lease_seconds}s; the worker stopped responding"
+        )
+    db.flush()
+    return len(jobs)
+
+
+def renew_job_lease(db: Session, job: Job) -> bool:
+    """Extend the lease; False means another actor has taken the job over."""
+    result = db.execute(
+        update(Job)
+        .where(
+            Job.id == job.id,
+            Job.status == JobStatus.running,
+            Job.locked_by == job.locked_by,
+        )
+        .values(locked_at=datetime.now(timezone.utc))
+    )
+    return result.rowcount == 1
 
 
 def mark_job_succeeded(job: Job) -> None:

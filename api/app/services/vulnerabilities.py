@@ -106,15 +106,15 @@ def upsert_findings(
             )
         )
         if finding:
-            was_resolved = finding.status == FindingStatus.resolved
-            finding.status = FindingStatus.open
+            # Only a resolved finding reopens; triage decisions survive rescans.
+            if finding.status == FindingStatus.resolved:
+                finding.status = FindingStatus.open
+                finding.resolved_at = None
+                notification_finding_ids.append(finding.id)
             finding.last_seen_scan_id = scan.id
             finding.severity = normalized.severity
             finding.fixed_version = normalized.fixed_version
             finding.risk_score = risk_score
-            finding.resolved_at = None
-            if was_resolved:
-                notification_finding_ids.append(finding.id)
         else:
             finding = Finding(
                 application_id=application.id,
@@ -161,7 +161,9 @@ def resolve_missing_findings(
         .join(Vulnerability, Finding.vulnerability_id == Vulnerability.id)
         .where(
             Finding.application_id == application.id,
-            Finding.status == FindingStatus.open,
+            Finding.status.in_(
+                [FindingStatus.open, FindingStatus.triaged, FindingStatus.in_progress]
+            ),
         )
     )
     if seen_finding_ids:

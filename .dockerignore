@@ -1,0 +1,29 @@
+# Version control, local environments and secrets
+.git
+**/.env
+**/.env.*
+!**/.env.example
+**/.venv
+
+# Local tooling and working notes
+ai-design
+.serena
+.agents
+.codex
+.pre-push-check-ignore.md
+
+# Caches and build output
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.ruff_cache
+**/.mypy_cache
+**/*.egg-info
+**/node_modules
+dist
+build
+
+# Local service data
+postgres-data
+minio-data
+worker-cache

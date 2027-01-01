@@ -1,11 +1,15 @@
+from uuid import UUID
+
 from fastapi import APIRouter, Depends
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from api.app import models, schemas
 from api.app.database import get_db
 from api.app.deps import Principal, get_principal, require_role
-from api.app.pagination import apply_cursor, encode_cursor
+from api.app.errors import problem
+from api.app.pagination import apply_cursor, clamp_limit, split_page
 from api.app.services.audit import audit
 from api.app.services.jobs import enqueue_job
 
@@ -20,7 +24,11 @@ def create_repository(
 ):
     repo = models.Repository(**payload.model_dump(), archived=False, fork=False, topics=[])
     db.add(repo)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise problem(409, "Conflict", "Repository is already registered") from exc
     audit(db, principal.actor, principal.role, "repository.create", "repository", str(repo.id))
     db.commit()
     db.refresh(repo)
@@ -33,14 +41,25 @@ def enqueue_repository_scan(
     db: Session = Depends(get_db),
     principal: Principal = Depends(require_role("operator")),
 ):
-    job = enqueue_job(db, models.JobType.scan, payload={"repository_id": repository_id})
+    try:
+        repo_uuid = UUID(repository_id)
+    except ValueError as exc:
+        raise problem(404, "Not Found", "Repository not found") from exc
+    if db.get(models.Repository, repo_uuid) is None:
+        raise problem(404, "Not Found", "Repository not found")
+    job = enqueue_job(
+        db,
+        models.JobType.scan,
+        repository_id=repo_uuid,
+        payload={"repository_id": str(repo_uuid)},
+    )
     audit(
         db,
         principal.actor,
         principal.role,
         "repository.scan.enqueue",
         "repository",
-        repository_id,
+        str(repo_uuid),
         job_id=str(job.id),
     )
     db.commit()
@@ -57,11 +76,7 @@ def list_repositories(
 ):
     stmt = apply_cursor(select(models.Repository), models.Repository, cursor, limit)
     rows = list(db.execute(stmt).scalars())
-    next_cursor = None
-    if len(rows) > limit:
-        last = rows[limit - 1]
-        next_cursor = encode_cursor(last.created_at, last.id)
-        rows = rows[:limit]
+    rows, next_cursor = split_page(rows, limit)
     return schemas.CursorPage(
         items=[schemas.RepositoryOut.model_validate(row).model_dump(mode="json") for row in rows],
         next_cursor=next_cursor,
@@ -81,7 +96,7 @@ def list_repository_classification_review(
         items = [item for item in items if item["gap_type"] == gap_type]
     if provider:
         items = [item for item in items if item["provider"] == provider.value]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 def repository_classification_gap_count(db: Session) -> int:

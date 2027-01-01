@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from api.app import models, schemas
 from api.app.database import get_db
 from api.app.deps import Principal, get_principal, require_role
-from api.app.pagination import apply_cursor, encode_cursor
+from api.app.pagination import apply_cursor, clamp_limit, split_page
 from api.app.services.audit import audit
 from api.app.services.jobs import enqueue_job
 
@@ -37,11 +37,7 @@ def list_jobs(
 ):
     stmt = apply_cursor(select(models.Job), models.Job, cursor, limit)
     rows = list(db.execute(stmt).scalars())
-    next_cursor = None
-    if len(rows) > limit:
-        last = rows[limit - 1]
-        next_cursor = encode_cursor(last.created_at, last.id)
-        rows = rows[:limit]
+    rows, next_cursor = split_page(rows, limit)
     return schemas.CursorPage(
         items=[schemas.JobOut.model_validate(row).model_dump(mode="json") for row in rows],
         next_cursor=next_cursor,
@@ -67,7 +63,7 @@ def list_retry_candidates(
             models.Job.attempts < models.Job.max_attempts,
         )
         .order_by(models.Job.created_at.desc(), models.Job.id.asc())
-        .limit(min(limit, 100))
+        .limit(clamp_limit(limit))
     )
     items = []
     for job in db.execute(stmt).scalars():
@@ -109,7 +105,7 @@ def list_job_backlog(
         items = [item for item in items if item["status"] == status.value]
     if reason:
         items = [item for item in items if item["reason"] == reason]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 @router.get("/concurrency-risks", response_model=schemas.CursorPage)
@@ -128,7 +124,7 @@ def list_job_concurrency_risks(
         items = [item for item in items if item["job_type"] == job_type.value]
     if status:
         items = [item for item in items if item["status"] == status.value]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 @router.get("/retry-posture", response_model=schemas.CursorPage)
@@ -147,7 +143,7 @@ def list_job_retry_posture(
         items = [item for item in items if item["job_type"] == job_type.value]
     if status:
         items = [item for item in items if item["status"] == status.value]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 def job_retry_gap_count(db: Session) -> int:

@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from uuid import UUID
 
@@ -21,6 +23,7 @@ from api.app.models import (
     ApplicationType,
     Finding,
     Job,
+    JobStatus,
     JobType,
     Notification,
     RemediationAction,
@@ -31,6 +34,7 @@ from api.app.models import (
     TriggerType,
     now_utc,
 )
+from api.app.schemas import RepositoryCreate
 from api.app.services.artifacts import ArtifactStore, artifact_key
 from api.app.services.jobs import (
     enqueue_job,
@@ -38,6 +42,8 @@ from api.app.services.jobs import (
     mark_job_failed,
     mark_job_succeeded,
     mark_job_timed_out,
+    reclaim_stale_jobs,
+    renew_job_lease,
 )
 from api.app.services.notifications import deliver_notification, enqueue_finding_notifications
 from api.app.services.registry import detect_applications
@@ -71,28 +77,63 @@ def default_process_timeout() -> float | None:
     return settings.worker_job_timeout_seconds if settings.worker_job_timeout_seconds > 0 else None
 
 
-def run_command(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+def run_command(
+    args: list[str], cwd: Path | None = None, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     timeout = default_process_timeout()
     try:
         return subprocess.run(
-            args, cwd=cwd, text=True, capture_output=True, check=False, timeout=timeout
+            args,
+            cwd=cwd,
+            env={**os.environ, **env} if env else None,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
         raise ScanTimeoutError(f"{args[0]} timed out after {timeout}s") from exc
 
 
+_CLONE_URL_PATTERN = re.compile(
+    r"(?:(?:https?|ssh)://[^\s/-]\S*|git@[A-Za-z0-9][A-Za-z0-9._-]*:[^\s:]\S*)"
+)
+_URL_CREDENTIALS_PATTERN = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s'\"]*@")
+
+
+def redact_url_credentials(text: str) -> str:
+    return _URL_CREDENTIALS_PATTERN.sub(r"\1***@", text)
+
+
+def resolve_local_source(local_path: str) -> Path:
+    configured = get_settings().worker_local_path_roots
+    roots = [Path(root.strip()).resolve() for root in configured.split(",") if root.strip()]
+    if not roots:
+        return Path(local_path)
+    source = Path(local_path).resolve()
+    if not any(source.is_relative_to(root) for root in roots):
+        raise RuntimeError("repository local_path is outside WORKER_LOCAL_PATH_ROOTS")
+    return source
+
+
 def clone_repository(repo: Repository, destination: Path) -> Path:
+    if not RepositoryCreate.is_safe_name(repo.name):
+        raise RuntimeError("repository name is not a safe path segment")
+    target = destination / repo.name
     if repo.local_path:
-        source = Path(repo.local_path)
-        target = destination / repo.name
-        shutil.copytree(source, target)
+        # Keep links as links so files outside the tree are not copied into the workspace.
+        shutil.copytree(resolve_local_source(repo.local_path), target, symlinks=True)
         return target
     if not repo.url:
         raise RuntimeError("repository has neither local_path nor url")
-    target = destination / repo.name
-    result = run_command(["git", "clone", "--depth", "1", repo.url, str(target)])
+    if not _CLONE_URL_PATTERN.fullmatch(repo.url):
+        raise RuntimeError("repository url must be https://, http://, ssh:// or git@host:path")
+    result = run_command(
+        ["git", "clone", "--depth", "1", "--", repo.url, str(target)],
+        env={"GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https:http:ssh"},
+    )
     if result.returncode != 0:
-        raise RuntimeError(f"git clone failed: {result.stderr.strip()}")
+        raise RuntimeError(f"git clone failed: {redact_url_credentials(result.stderr.strip())}")
     return target
 
 
@@ -156,12 +197,21 @@ def run_syft(target: Path, output_path: Path) -> dict:
 # Some scanners exit non-zero to signal "findings were reported", not a scanner failure.
 _TOLERATED_FINDINGS_EXIT_CODES: dict[str, tuple[int, ...]] = {
     "gitleaks": (1,),
+    "osv-scanner": (1,),
     "semgrep": (1,),
+}
+# Exit codes meaning "nothing to scan", mapped to the equivalent empty report.
+_EMPTY_RESULT_EXIT_CODES: dict[tuple[str, int], dict] = {
+    ("osv-scanner", 128): {"results": []},
 }
 
 
 def run_json_scanner(tool: str, args: list[str], output_path: Path) -> dict | list:
     result = run_command(args)
+    empty = _EMPTY_RESULT_EXIT_CODES.get((tool, result.returncode))
+    if empty is not None:
+        output_path.write_text(json.dumps(empty), encoding="utf-8")
+        return json.loads(json.dumps(empty))
     if result.returncode not in (0, *_TOLERATED_FINDINGS_EXIT_CODES.get(tool, ())):
         raise RuntimeError(f"{tool} failed: {result.stderr.strip() or result.stdout.strip()}")
     if not result.stdout.strip():
@@ -209,6 +259,7 @@ def run_gitleaks(target: Path, output_path: Path) -> list:
             "--source",
             str(target),
             "--no-git",
+            "--redact",
             "--report-format",
             "json",
             "--report-path",
@@ -415,6 +466,14 @@ def scan_application(
         return False
 
 
+def checkpoint_job(db: Session, job: Job) -> None:
+    """Persist progress and renew the lease so it only has to cover one unit of work."""
+    if job.locked_by and not renew_job_lease(db, job):
+        db.commit()
+        raise RuntimeError(f"lost ownership of job {job.id}")
+    db.commit()
+
+
 def run_scan_job(db: Session, job: Job) -> None:
     payload = job.payload or {}
     repo_id = job.repository_id or payload.get("repository_id")
@@ -440,6 +499,7 @@ def run_scan_job(db: Session, job: Job) -> None:
                 latest = latest_scan_for_application(db, app)
                 if not latest or latest.status != ScanStatus.timed_out:
                     all_timed_out = False
+            checkpoint_job(db, job)
         if successes == 0:
             if all_timed_out:
                 raise ScanTimeoutError("all application scans timed out")
@@ -575,6 +635,7 @@ def run_remediation_validation_job(db: Session, job: Job) -> None:
             )
             scan = latest_scan_for_application(db, app)
             record_remediation_validation_result(db, actions, app, scan, success=success)
+            checkpoint_job(db, job)
             if success:
                 successes += 1
             else:
@@ -601,8 +662,10 @@ def run_notification_job(db: Session, job: Job) -> None:
         stmt = select(Notification).where(Notification.status == "queued")
 
     settings = get_settings()
-    for notification in db.scalars(stmt):
+    for notification in list(db.scalars(stmt)):
         deliver_notification(notification, settings=settings)
+        # Commit per message so a retry never resends what already went out.
+        checkpoint_job(db, job)
 
 
 def run_issue_create_job(db: Session, job: Job) -> None:
@@ -691,25 +754,78 @@ def handle_job(db: Session, job: Job) -> None:
         )
 
 
+def _write_job_status(
+    db: Session, job_id: UUID, worker_id: str, mark: Callable[[Job], None]
+) -> bool:
+    job = db.scalar(
+        select(Job)
+        .where(Job.id == job_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if not job or job.status != JobStatus.running or job.locked_by != worker_id:
+        logger.warning("job no longer owned by this worker, status discarded id=%s", job_id)
+        return False
+    mark(job)
+    return True
+
+
+def finalize_job(
+    db: Session,
+    job_id: UUID,
+    worker_id: str,
+    mark: Callable[[Job], None],
+    error: str | None = None,
+) -> bool:
+    """Commit the job's work with its status; on a database error record a failure instead."""
+    try:
+        written = _write_job_status(db, job_id, worker_id, mark)
+        db.commit()
+        return written
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("could not persist job results id=%s", job_id)
+        db.rollback()
+        message = _clean_error(error or f"could not persist job results: {exc}")
+        _write_job_status(db, job_id, worker_id, lambda job: mark_job_failed(job, message))
+        db.commit()
+        return False
+
+
+def _clean_error(error: str) -> str:
+    # PostgreSQL text columns reject NUL, which scanner output can contain.
+    return error.replace("\x00", "")
+
+
 def work_once(worker_id: str) -> bool:
     with SessionLocal() as db:
+        reclaimed = reclaim_stale_jobs(db, get_settings().worker_job_lease_seconds)
+        db.commit()
+        if reclaimed:
+            logger.warning("reclaimed stale jobs count=%s", reclaimed)
         job = lock_next_job(db, worker_id)
         if not job:
             db.commit()
             return False
+        # Make running/attempts durable before doing work that may crash the process.
+        db.commit()
+        job_id, job_type = job.id, job.job_type
         try:
             handle_job(db, job)
-            mark_job_succeeded(job)
-            db.commit()
-            logger.info("job succeeded id=%s type=%s", job.id, job.job_type)
         except ScanTimeoutError as exc:
-            logger.exception("job timed out id=%s", job.id)
-            mark_job_timed_out(job, str(exc))
-            db.commit()
+            logger.exception("job timed out id=%s", job_id)
+            error = _clean_error(str(exc))
+            finalize_job(
+                db, job_id, worker_id, lambda row: mark_job_timed_out(row, error), error=error
+            )
         except Exception as exc:  # noqa: BLE001
-            logger.exception("job failed id=%s", job.id)
-            mark_job_failed(job, str(exc))
-            db.commit()
+            logger.exception("job failed id=%s", job_id)
+            error = _clean_error(str(exc))
+            finalize_job(
+                db, job_id, worker_id, lambda row: mark_job_failed(row, error), error=error
+            )
+        else:
+            if finalize_job(db, job_id, worker_id, mark_job_succeeded):
+                logger.info("job succeeded id=%s type=%s", job_id, job_type)
     return True
 
 
@@ -718,7 +834,11 @@ def main() -> None:
     worker_id = f"{socket.gethostname()}:{os.getpid()}"
     logger.info("worker started id=%s", worker_id)
     while True:
-        did_work = work_once(worker_id)
+        try:
+            did_work = work_once(worker_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("worker iteration failed")
+            did_work = False
         if not did_work:
             time.sleep(settings.worker_poll_interval_seconds)
 

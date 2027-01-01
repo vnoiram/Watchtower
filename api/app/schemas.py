@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from api.app import models
 
@@ -30,6 +30,22 @@ class RepositoryCreate(BaseModel):
     visibility: str | None = None
     default_branch: str | None = "main"
     source_classification: models.SourceClassification = models.SourceClassification.private
+
+    @field_validator("name")
+    @classmethod
+    def reject_unsafe_name(cls, value: str) -> str:
+        # RepositoryOut inherits this class and must still serialize rows stored earlier.
+        if cls is RepositoryCreate and not cls.is_safe_name(value):
+            raise ValueError("repository name must be a single safe path segment")
+        return value
+
+    @staticmethod
+    def is_safe_name(value: str) -> bool:
+        return not (
+            value in ("", ".", "..")
+            or value.startswith("-")
+            or any(char in value for char in ("/", "\\", "\0"))
+        )
 
 
 class RepositoryOut(RepositoryCreate):

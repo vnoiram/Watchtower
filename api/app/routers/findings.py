@@ -9,7 +9,7 @@ from api.app import models, schemas
 from api.app.database import get_db
 from api.app.deps import Principal, get_principal, require_role
 from api.app.errors import problem
-from api.app.pagination import apply_cursor, encode_cursor
+from api.app.pagination import apply_cursor, clamp_limit, split_page
 from api.app.services.remediation import (
     ACTION_TYPE_GITHUB_ISSUE,
     OPEN_REMEDIATION_STATUSES,
@@ -38,11 +38,7 @@ def list_findings(
         stmt = stmt.where(models.Finding.severity == severity)
     stmt = apply_cursor(stmt, models.Finding, cursor, limit)
     rows = list(db.execute(stmt).scalars())
-    next_cursor = None
-    if len(rows) > limit:
-        last = rows[limit - 1]
-        next_cursor = encode_cursor(last.created_at, last.id)
-        rows = rows[:limit]
+    rows, next_cursor = split_page(rows, limit)
     return schemas.CursorPage(
         items=[schemas.FindingOut.model_validate(row).model_dump(mode="json") for row in rows],
         next_cursor=next_cursor,
@@ -107,7 +103,7 @@ def list_resolution_candidates(
                 latest_successful_scan_created_at=latest_scan.created_at,
             ).model_dump(mode="json")
         )
-        if len(items) >= min(limit, 100):
+        if len(items) >= clamp_limit(limit):
             break
     return schemas.CursorPage(items=items, next_cursor=None)
 
@@ -128,7 +124,7 @@ def list_finding_lifecycle_review(
         items = [item for item in items if item["severity"] == severity.value]
     if status:
         items = [item for item in items if item["status"] == status.value]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 @router.get("/evidence-gaps", response_model=schemas.CursorPage)
@@ -147,7 +143,7 @@ def list_finding_evidence_gaps(
         items = [item for item in items if item["severity"] == severity.value]
     if status:
         items = [item for item in items if item["status"] == status.value]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 @router.get("/medium-review", response_model=schemas.CursorPage)
@@ -163,7 +159,7 @@ def list_medium_review(
         items = [item for item in items if item["review_type"] == review_type]
     if status:
         items = [item for item in items if item["status"] == status.value]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 @router.get("/risk-score-explanations", response_model=schemas.CursorPage)
@@ -182,7 +178,7 @@ def list_risk_score_explanations(
         items = [item for item in items if item["severity"] == severity.value]
     if application_id:
         items = [item for item in items if item["application_id"] == str(application_id)]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 @router.get("/traceability", response_model=schemas.CursorPage)
@@ -201,7 +197,7 @@ def list_finding_traceability(
         items = [item for item in items if item["severity"] == severity.value]
     if status:
         items = [item for item in items if item["status"] == status.value]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 @router.get("/critical-high-triage", response_model=schemas.CursorPage)
@@ -220,7 +216,7 @@ def list_critical_high_triage(
         items = [item for item in items if item["status"] == status.value]
     if missing:
         items = [item for item in items if missing in item["missing"]]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 @router.post("/{finding_id}/github-issue", response_model=schemas.RemediationActionOut)

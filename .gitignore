@@ -15,3 +15,5 @@ node_modules/
 dist/
 build/
 .pre-push-check-ignore.md
+ai-design/
+.serena/

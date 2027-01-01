@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     smtp_from: str | None = None
     worker_poll_interval_seconds: int = 5
     worker_job_timeout_seconds: int = 1800
+    worker_job_lease_seconds: int = 21600
+    worker_local_path_roots: str = ""
     scan_scheduler_interval_seconds: int = 86400
     scan_scheduler_stale_after_hours: int = 24
     scan_scheduler_limit: int | None = None

@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from api.app import models, schemas
 from api.app.database import get_db
 from api.app.deps import Principal, get_principal, require_role
-from api.app.pagination import apply_cursor, encode_cursor
+from api.app.pagination import apply_cursor, clamp_limit, split_page
 from api.app.services.audit import audit
 
 router = APIRouter(prefix="/scans", tags=["scans"])
@@ -39,11 +39,7 @@ def list_scans(
 ):
     stmt = apply_cursor(select(models.Scan), models.Scan, cursor, limit)
     rows = list(db.execute(stmt).scalars())
-    next_cursor = None
-    if len(rows) > limit:
-        last = rows[limit - 1]
-        next_cursor = encode_cursor(last.created_at, last.id)
-        rows = rows[:limit]
+    rows, next_cursor = split_page(rows, limit)
     return schemas.CursorPage(
         items=[schemas.ScanOut.model_validate(row).model_dump(mode="json") for row in rows],
         next_cursor=next_cursor,
@@ -66,7 +62,7 @@ def list_scan_evidence_quality(
         items = [item for item in items if item["status"] == status.value]
     if tool:
         items = [item for item in items if item["tool"] == tool]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 @router.get("/raw-artifacts", response_model=schemas.CursorPage)
@@ -85,7 +81,7 @@ def list_raw_scan_artifacts(
         items = [item for item in items if item["gap_type"] == gap_type]
     if repository_id:
         items = [item for item in items if item["repository_id"] == str(repository_id)]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 @router.get("/daily-slo", response_model=schemas.CursorPage)
@@ -101,7 +97,7 @@ def list_daily_scan_slo(
         items = [item for item in items if item["breached"] is breached]
     if status:
         items = [item for item in items if item["latest_scheduled_scan_status"] == status.value]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 @router.get("/daily-execution-evidence", response_model=schemas.CursorPage)
@@ -117,7 +113,7 @@ def list_daily_scan_execution_evidence(
         items = [item for item in items if item["issue_type"] == issue_type]
     if evidence_present is not None:
         items = [item for item in items if item["evidence_present"] is evidence_present]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 @router.get("/format-compliance", response_model=schemas.CursorPage)
@@ -136,7 +132,7 @@ def list_scan_format_compliance(
         items = [item for item in items if item["tool"] == tool]
     if status:
         items = [item for item in items if item["status"] == status.value]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 @router.get("/freshness-buckets", response_model=schemas.CursorPage)
@@ -155,7 +151,7 @@ def list_scan_freshness_buckets(
         items = [item for item in items if item["lifecycle"] == lifecycle.value]
     if repository_id:
         items = [item for item in items if item["repository_id"] == str(repository_id)]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 @router.get("/result-consistency", response_model=schemas.CursorPage)
@@ -174,7 +170,7 @@ def list_scan_result_consistency(
         items = [item for item in items if item["status"] == status.value]
     if tool:
         items = [item for item in items if item["tool"] == tool]
-    return schemas.CursorPage(items=items[: min(limit, 100)], next_cursor=None)
+    return schemas.CursorPage(items=items[: clamp_limit(limit)], next_cursor=None)
 
 
 def daily_scan_slo_breach_count(db: Session) -> int:
