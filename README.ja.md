@@ -153,9 +153,27 @@ API は `/v1` 配下に namespaced されています。`.env` に `API_TOKEN` �
 - policy の名前以外を変更すると queued の task は取り消され、新しい条件で計画し直されます。
 - task の失敗、ホストのオフライン、24 時間 inventory がないホスト (パッチ対象外になります)、policy の停止は Slack/Discord に通知されます。
 
+### Windows ホスト
+
+Windows 10/11 と Server 2016 以降には、`agent/windows/` の専用 agent を使います (Windows PowerShell 5.1 のみ。Python や追加モジュールは不要)。更新は Windows Update Agent 経由で適用するため、WSUS やグループポリシーの承認設定に従います。**実機の Windows では未検証です** (Linux 上の PowerShell 7 で、Windows 固有の部分を差し替えてテストしています)。そのディレクトリで管理者権限の PowerShell から実行します (token は対話入力または標準入力)。
+
+```powershell
+# クライアント版 Windows は既定でスクリプトを実行できません。このウィンドウ (プロセス) に限り許可します。
+Set-ExecutionPolicy -Scope Process Bypass
+.\install.ps1 -ServerUrl https://tower.example.com [-AllowReboot] [-RebootWithActiveUser]
+.\install.ps1 -Uninstall
+```
+
+- agent は SYSTEM のスケジュールタスク (起動時と 5 分ごと) として `%ProgramFiles%\WatchtowerAgent` から実行されます。設定、資格情報、ログは SYSTEM と Administrators だけがアクセスできる `%ProgramData%\WatchtowerAgent` に置きます。
+- `security` の対象は、Security / Critical カテゴリと MSRC 深刻度のある更新、およびウイルス定義です。機能更新、ドライバー、プレビュー、入力を求める更新は適用せず、未適用の件数にも含めないため、手動で適用してください。更新の使用許諾は自動で承諾します。
+- 誰かがサインインしている間 (ロック中・切断中を含む) は、`-RebootWithActiveUser` を指定しない限り再起動しません。BitLocker の起動前 PIN があると無人再起動はできません。
+- サーバ証明書は Windows の証明書ストアで検証します。プライベート CA は `LocalMachine\Root` に導入してください。HTTP プロキシには対応していません。
+- `sysprep` せずに複製した仮想マシンは machine id が同じになり、2 台目の登録は拒否されます (409)。
+- 本番で使う前に、使い捨ての仮想マシンで `agent\windows\verify.ps1` を実行してください (既定は読み取りのみ。`-Apply [-Reboot]` は更新を適用し、再起動後は `-Resume`)。Windows Sandbox は使えません。
+
 ### 制限
 
-Windows には対応していません。メンテナンスウィンドウは UTC のみです。更新のロールバックはありません。task に署名はなく、完全性は TLS とタワーのデータベースに依存します。後続の ring には、カナリアで検証した版より新しい版が届くことがあります。agent 自身の自動更新はありません。
+メンテナンスウィンドウは UTC のみです。更新のロールバックはありません。task に署名はなく、完全性は TLS とタワーのデータベースに依存します。後続の ring には、カナリアで検証した版より新しい版が届くことがあります。agent 自身の自動更新はありません。
 
 ## ローカルチェック
 

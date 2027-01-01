@@ -155,9 +155,27 @@ Ring 0 is patched first; a higher ring follows only after every lower-ring host 
 - Changing a policy (other than its name) cancels its queued tasks; they are planned again under the new terms.
 - Notifications (Slack/Discord) are sent for failed tasks, offline hosts, hosts without an inventory for 24 hours (they are not patched) and halted policies.
 
+### Windows hosts
+
+Windows 10/11 and Server 2016 or later are served by a separate agent in `agent/windows/` (Windows PowerShell 5.1, no Python or modules). It installs software updates through the Windows Update Agent, so WSUS and Group Policy approvals still apply. **It has not been run on real Windows yet**: it is tested with PowerShell 7 on Linux with the Windows parts faked. From an elevated PowerShell in that directory (the token is prompted for, or read from stdin):
+
+```powershell
+# Windows clients block scripts by default; this lifts that for the current window only.
+Set-ExecutionPolicy -Scope Process Bypass
+.\install.ps1 -ServerUrl https://tower.example.com [-AllowReboot] [-RebootWithActiveUser]
+.\install.ps1 -Uninstall
+```
+
+- The agent runs as a SYSTEM scheduled task (at startup and every five minutes) from `%ProgramFiles%\WatchtowerAgent`; its config, credential and log are in `%ProgramData%\WatchtowerAgent`, open to SYSTEM and Administrators only.
+- `security` covers the Security and Critical categories and updates with an MSRC severity, plus antivirus definitions. Feature updates, drivers, previews and updates that ask for input are never installed and are not counted as pending, so install those by hand. Update licence terms are accepted automatically.
+- While someone is signed in (even locked or disconnected) the machine is not rebooted unless `-RebootWithActiveUser` was given. A BitLocker pre-boot PIN blocks unattended reboots.
+- Server certificates are checked against the Windows certificate store; import a private CA into `LocalMachine\Root`. HTTP proxies are not supported.
+- Virtual machines cloned without `sysprep` share one machine id: enrolling the second one is refused (409).
+- Before relying on it, run `agent\windows\verify.ps1` in a disposable virtual machine (read-only by default, `-Apply [-Reboot]` installs updates, then `-Resume`). Windows Sandbox is not suitable.
+
 ### Limits
 
-No Windows support. Maintenance windows are UTC only. Updates are not rolled back. Tasks are not signed, so their integrity rests on TLS and the tower database. Later rings may receive newer package versions than the canary tested. The agent does not update itself.
+Maintenance windows are UTC only. Updates are not rolled back. Tasks are not signed, so their integrity rests on TLS and the tower database. Later rings may receive newer package versions than the canary tested. The agent does not update itself.
 
 ## Local Checks
 
