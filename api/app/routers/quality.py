@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from api.app import models, schemas
 from api.app.database import get_db
 from api.app.deps import Principal, get_principal
+from api.app.services.fleet import is_fleet_notification
 
 router = APIRouter(prefix="/quality", tags=["quality"])
 
@@ -332,7 +333,7 @@ def metadata_completeness_items(db: Session) -> list[dict]:
     ):
         finding = _finding_from_notification(db, notification)
         app, repo = _finding_application_repository(db, finding)
-        if finding is None:
+        if finding is None and not is_fleet_notification(notification.metadata_json):
             items.append(
                 _metadata_item(
                     "missing_finding_context",
@@ -421,7 +422,7 @@ def orphan_evidence_items(db: Session) -> list[dict]:
     ):
         finding = _finding_from_notification(db, notification)
         app, repo = _finding_application_repository(db, finding)
-        if finding is None:
+        if finding is None and not is_fleet_notification(notification.metadata_json):
             items.append(
                 _orphan_item(
                     "notification_without_finding",

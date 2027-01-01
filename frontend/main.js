@@ -3404,3 +3404,107 @@ findings.addEventListener("click", async (event) => {
   }
 });
 refresh();
+
+const fleetSummary = document.querySelector("#fleet-summary");
+const fleetHosts = document.querySelector("#fleet-hosts");
+const fleetPolicies = document.querySelector("#fleet-policies");
+const fleetTasks = document.querySelector("#fleet-tasks");
+const weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+function renderFleetRows(target, columns, rows, emptyMessage) {
+  target.innerHTML = rows.length
+    ? rows
+        .map((cells) => `<tr>${cells.map((cell) => `<td>${escapeHtml(cell)}</td>`).join("")}</tr>`)
+        .join("")
+    : `<tr><td colspan="${columns}">${escapeHtml(emptyMessage)}</td></tr>`;
+}
+
+function fleetTime(value) {
+  return value ? formatDateTime(value) : "-";
+}
+
+function fleetWindow(policy) {
+  const start = policy.window_start_minute;
+  const clock = `${String(Math.floor(start / 60)).padStart(2, "0")}:${String(start % 60).padStart(2, "0")}`;
+  const days = policy.window_days.map((day) => weekdays[day]).join(" ") || "run-now only";
+  return `${days} ${clock} +${policy.window_duration_minutes}m`;
+}
+
+function renderFleetSummary(summary) {
+  const cards = [
+    ["Active hosts", summary.active, ""],
+    ["Offline hosts", summary.offline, summary.offline ? "danger" : ""],
+    ["Stale inventory", summary.stale_inventory, summary.stale_inventory ? "danger" : ""],
+    ["With security updates", summary.with_security_updates, summary.with_security_updates ? "warn" : ""],
+    ["Reboot required", summary.reboot_required, summary.reboot_required ? "warn" : ""],
+    ["Failed tasks (24h)", summary.failed_tasks_24h, summary.failed_tasks_24h ? "danger" : ""],
+    ["Halted policies", summary.halted_policies, summary.halted_policies ? "danger" : ""],
+    ["Fleet actions", summary.actions_enabled ? "on" : "off", ""],
+  ];
+  fleetSummary.innerHTML = cards
+    .map(
+      ([label, value, tone]) =>
+        `<article class="metric ${tone}"><strong>${escapeHtml(value)}</strong><span>${escapeHtml(label)}</span></article>`,
+    )
+    .join("");
+}
+
+// Loaded separately from refresh() so that neither side's failure blanks the other.
+async function loadFleet() {
+  try {
+    const [summary, hosts, policies, tasks] = await Promise.all([
+      loadJson("/hosts/summary"),
+      loadJson("/hosts?limit=100"),
+      loadJson("/patch-policies?limit=100"),
+      loadJson("/host-tasks?limit=20"),
+    ]);
+    renderFleetSummary(summary);
+    renderFleetRows(
+      fleetHosts,
+      7,
+      hosts.items.map((host) => [
+        host.hostname,
+        `${host.host_group} / ${host.ring}`,
+        host.os_name || host.os_id || "-",
+        host.status === "active" && host.offline ? "offline" : host.status,
+        `${host.security_updates} / ${host.pending_updates}`,
+        host.reboot_required ? "required" : "-",
+        fleetTime(host.last_seen_at),
+      ]),
+      "No hosts enrolled",
+    );
+    renderFleetRows(
+      fleetPolicies,
+      6,
+      policies.items.map((policy) => [
+        policy.name,
+        policy.host_group,
+        policy.halted_at ? "halted" : policy.enabled ? "enabled" : "disabled",
+        fleetWindow(policy),
+        `${policy.scope} / ${policy.reboot}`,
+        policy.halt_reason || "-",
+      ]),
+      "No patch policies",
+    );
+    renderFleetRows(
+      fleetTasks,
+      5,
+      tasks.items.map((task) => [
+        task.hostname,
+        task.task_type,
+        task.status,
+        fleetTime(task.created_at),
+        task.error || "-",
+      ]),
+      "No tasks",
+    );
+  } catch (error) {
+    fleetSummary.innerHTML = "";
+    renderFleetRows(fleetHosts, 7, [], `Unable to load fleet hosts: ${error.message}`);
+    renderFleetRows(fleetPolicies, 6, [], "Unable to load patch policies");
+    renderFleetRows(fleetTasks, 5, [], "Unable to load fleet tasks");
+  }
+}
+
+document.querySelector("#refresh").addEventListener("click", loadFleet);
+loadFleet();

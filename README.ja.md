@@ -92,6 +92,61 @@ API は `/v1` 配下に namespaced されています。`.env` に `API_TOKEN` �
 - `SLACK_WEBHOOK_URL`, `DISCORD_WEBHOOK_URL`, `SMTP_*`: 任意の通知配信チャンネル。
 - `WORKER_*` と `SCAN_SCHEDULER_*`: worker timeout、polling、hardening、scheduler behavior。
 
+## ホストフリート
+
+各 Linux ホスト (systemd、apt または dnf、Python 3.8 以上) の agent が 5 分ごとにタワーへ問い合わせます。タワーは未適用の更新を表示し、更新の適用、古いコードのまま動いているサービスの再起動、必要な場合の OS 再起動を実施できます。
+
+安全側の既定値:
+
+- `FLEET_ACTIONS_ENABLED=false`: ホストは状態を報告するだけで、task は一切渡されません。
+- patch policy は無効状態、`scope=security`、`reboot=never` で作成されます。
+- タワーが要求できるのは固定の 4 種類の task だけで、コマンドや unit 名は送れません。
+- 再起動は、policy とホスト側のローカル設定 (`--allow-reboot`) の両方が許可した場合にのみ実行されます。
+- `API_TOKEN` が `change-me` のままで `API_TOKENS` が空の間は、管理系の変更操作を拒否します (503)。
+
+### 有効化の手順
+
+1. `.env` に強い `API_TOKEN` (または `API_TOKENS`) を設定し、`docker compose run --rm api alembic upgrade head` を実行して、`fleet` サービスを含むスタックを起動します。
+2. リモートホストを管理する場合は、API の前段に TLS リバースプロキシを置いてください。compose は loopback にしか公開せず、agent は loopback 以外では HTTPS を必須とします。ホストのネットワークには `/v1/agent/` だけを公開し、それ以外の管理 API は管理端末からのみ到達できるようにしてください。
+3. 一度だけ使える登録 token を発行します (平文はこの応答でしか表示されません)。
+
+   ```bash
+   curl -sS -X POST https://tower.example.com/v1/hosts/enrollment-tokens \
+     -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
+     -d '{"label": "web-canary", "host_group": "web", "ring": 0}'
+   ```
+
+4. 対象ホストで root として agent を導入し、token は標準入力で渡します。
+
+   ```bash
+   sudo agent/install.sh --server-url https://tower.example.com [--ca-file F] [--allow-reboot]
+   ```
+
+5. ホストグループの policy を作成します。曜日は 0 (月) から 6、開始は 00:00 UTC からの分数です。
+
+   ```bash
+   curl -sS -X POST https://tower.example.com/v1/patch-policies \
+     -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
+     -d '{"name": "web", "host_group": "web", "enabled": true, "scope": "security",
+          "window_days": [1, 3], "window_start_minute": 1020, "window_duration_minutes": 180,
+          "reboot": "if_required", "max_concurrent": 1, "max_failures": 1, "soak_minutes": 30}'
+   ```
+
+6. `FLEET_ACTIONS_ENABLED=true` を設定し、`api` と `fleet` のコンテナを作り直します。
+
+まず ring 0 に適用します。上位の ring は、下位の ring の全ホストがオンラインで、かつ作業がないか、成功してから `soak_minutes` 以上経過している場合にのみ進みます。1 つの枠で policy が同じホストを処理するのは 1 回までです。
+
+- 緊急対応: `POST /v1/patch-policies/{id}/run-now` で直ちに枠を開きます (`{"duration_minutes": 180}`)。ring、同時実行数、失敗上限は維持されます。
+- `max_failures` に達した policy は停止します。原因を取り除いてから `POST /v1/patch-policies/{id}/resume` を実行してください。
+- ホストの廃棄: `POST /v1/hosts/{id}/revoke`。オフラインのホストは、復帰するか revoke されるまで上位 ring を止めます。
+- 失敗上限は、直近 24 時間 (かつ最後の resume 以降) に失敗した task を数えます。
+- policy の名前以外を変更すると queued の task は取り消され、新しい条件で計画し直されます。
+- task の失敗、ホストのオフライン、24 時間 inventory がないホスト (パッチ対象外になります)、policy の停止は Slack/Discord に通知されます。
+
+### 制限
+
+Windows には対応していません。枠は UTC 固定です。更新のロールバックはありません。task に署名はなく、完全性は TLS とタワーのデータベースに依存します。後続の ring には、カナリアで検証した版より新しい版が届くことがあります。agent 自身の自動更新はありません。
+
 ## ローカルチェック
 
 ```bash

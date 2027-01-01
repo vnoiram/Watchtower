@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from api.app import models, schemas
 from api.app.database import get_db
 from api.app.deps import Principal, get_principal
+from api.app.services.fleet import is_fleet_notification
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
 
@@ -153,7 +154,7 @@ def notification_retry_posture_items(db: Session) -> list[dict]:
                     "Failed notification has no queued retry job",
                 )
             )
-        if finding is None:
+        if finding is None and not is_fleet_notification(notification.metadata_json):
             items.append(
                 _retry_item(
                     "missing_finding_context",

@@ -19,6 +19,55 @@
         <input id="token" type="password" placeholder="API token" />
       </section>
       <section class="metrics" id="metrics"></section>
+      <section class="metrics" id="fleet-summary"></section>
+      <section class="panel">
+        <h2>Fleet Hosts</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Host</th>
+              <th>Group / ring</th>
+              <th>OS</th>
+              <th>State</th>
+              <th>Security / all updates</th>
+              <th>Reboot</th>
+              <th>Last seen</th>
+            </tr>
+          </thead>
+          <tbody id="fleet-hosts"></tbody>
+        </table>
+      </section>
+      <section class="panel">
+        <h2>Fleet Patch Policies</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Policy</th>
+              <th>Group</th>
+              <th>State</th>
+              <th>Window (UTC)</th>
+              <th>Scope / reboot</th>
+              <th>Halt reason</th>
+            </tr>
+          </thead>
+          <tbody id="fleet-policies"></tbody>
+        </table>
+      </section>
+      <section class="panel">
+        <h2>Fleet Recent Tasks</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Host</th>
+              <th>Task</th>
+              <th>Status</th>
+              <th>Created</th>
+              <th>Error</th>
+            </tr>
+          </thead>
+          <tbody id="fleet-tasks"></tbody>
+        </table>
+      </section>
       <section class="panel">
         <h2>Open Critical/High Findings</h2>
         <table>

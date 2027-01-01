@@ -94,6 +94,61 @@ Copy `.env.example` to `.env` and adjust values for your environment. Important 
 - `SLACK_WEBHOOK_URL`, `DISCORD_WEBHOOK_URL`, `SMTP_*`: optional notification delivery channels.
 - `WORKER_*` and `SCAN_SCHEDULER_*`: worker timeout, polling, hardening, and scheduler behavior.
 
+## Host Fleet
+
+An agent on each Linux host (systemd; apt or dnf; Python 3.8+) polls the tower every five minutes. The tower shows pending updates and can apply them, restart the services left running on old code, and reboot when required.
+
+Safe defaults:
+
+- `FLEET_ACTIONS_ENABLED=false`: hosts report, but no task is ever handed out.
+- Patch policies start disabled, with `scope=security` and `reboot=never`.
+- The tower can only request four fixed task types; it cannot send commands or unit names.
+- A host reboots only if both the policy and the host's local config allow it (`--allow-reboot`).
+- Management changes are refused (503) while `API_TOKEN` is still `change-me` and `API_TOKENS` is empty.
+
+### Enabling it
+
+1. Set a strong `API_TOKEN` (or `API_TOKENS`) in `.env`, run `docker compose run --rm api alembic upgrade head`, and start the stack, including the `fleet` service.
+2. For remote hosts, put a TLS reverse proxy in front of the API: compose binds it to loopback, and agents require HTTPS for anything but loopback. Expose only `/v1/agent/` to the host network; keep the rest of the API (management) reachable from administrator machines only.
+3. Create a single-use enrollment token (shown only once):
+
+   ```bash
+   curl -sS -X POST https://tower.example.com/v1/hosts/enrollment-tokens \
+     -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
+     -d '{"label": "web-canary", "host_group": "web", "ring": 0}'
+   ```
+
+4. On the host, install the agent as root and supply the token on stdin:
+
+   ```bash
+   sudo agent/install.sh --server-url https://tower.example.com [--ca-file F] [--allow-reboot]
+   ```
+
+5. Create a policy for the host group. Days are 0 (Monday) to 6; the start is in minutes after 00:00 UTC:
+
+   ```bash
+   curl -sS -X POST https://tower.example.com/v1/patch-policies \
+     -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
+     -d '{"name": "web", "host_group": "web", "enabled": true, "scope": "security",
+          "window_days": [1, 3], "window_start_minute": 1020, "window_duration_minutes": 180,
+          "reboot": "if_required", "max_concurrent": 1, "max_failures": 1, "soak_minutes": 30}'
+   ```
+
+6. Set `FLEET_ACTIONS_ENABLED=true` and recreate the `api` and `fleet` containers.
+
+Ring 0 is patched first; a higher ring follows only after every lower-ring host is online and either has nothing to do or succeeded at least `soak_minutes` ago. Each policy runs at most once per host per window.
+
+- Urgent fix: `POST /v1/patch-policies/{id}/run-now` opens a window immediately (`{"duration_minutes": 180}`). Rings, concurrency and the failure limit still apply.
+- A policy that reaches `max_failures` is halted. Fix the cause, then `POST /v1/patch-policies/{id}/resume`.
+- Retiring a host: `POST /v1/hosts/{id}/revoke`. An offline host holds back higher rings until it returns or is revoked.
+- The failure limit counts tasks that failed in the last 24 hours (since the last resume).
+- Changing a policy (other than its name) cancels its queued tasks; they are planned again under the new terms.
+- Notifications (Slack/Discord) are sent for failed tasks, offline hosts, hosts without an inventory for 24 hours (they are not patched) and halted policies.
+
+### Limits
+
+No Windows support. Windows are UTC only. Updates are not rolled back. Tasks are not signed, so their integrity rests on TLS and the tower database. Later rings may receive newer package versions than the canary tested. The agent does not update itself.
+
 ## Local Checks
 
 ```bash

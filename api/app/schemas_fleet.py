@@ -1,0 +1,347 @@
+import json
+import math
+from datetime import datetime
+from typing import Annotated, Any, Literal
+from uuid import UUID
+
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
+
+from api.app.services.fleet import aware
+
+MAX_RESULT_BYTES = 256 * 1024
+MAX_ERROR_CHARS = 8192
+MAX_JSON_DEPTH = 32
+
+UtcDatetime = Annotated[datetime, AfterValidator(aware)]
+Name = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True, min_length=1, max_length=100, pattern=r"^[^\x00-\x1f\x7f]+$"
+    ),
+]
+Ring = Annotated[StrictInt, Field(ge=0, le=1000)]
+
+
+def _sanitize(value: Any, depth: int = 0) -> Any:
+    """Drop what PostgreSQL cannot store: NUL, lone surrogates and non-finite numbers."""
+    # Truncate rather than reject: a validation error echoes its input, and echoing a deeply
+    # nested one overflows the stack.
+    if depth > MAX_JSON_DEPTH:
+        return None
+    if isinstance(value, str):
+        return value.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {
+            _sanitize(key, depth + 1): _sanitize(item, depth + 1) for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize(item, depth + 1) for item in value]
+    return value
+
+
+class AgentModel(BaseModel):
+    """Agent payloads: unknown fields are ignored so newer agents keep working."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    @model_validator(mode="before")
+    @classmethod
+    def sanitize(cls, data: Any) -> Any:
+        return _sanitize(data)
+
+
+class Facts(AgentModel):
+    os_id: str | None = Field(default=None, max_length=100)
+    os_name: str | None = Field(default=None, max_length=255)
+    os_version: str | None = Field(default=None, max_length=100)
+    kernel: str | None = Field(default=None, max_length=255)
+    arch: str | None = Field(default=None, max_length=100)
+    agent_version: str | None = Field(default=None, max_length=100)
+    boot_id: str | None = Field(default=None, max_length=100)
+    reboot_required: bool = False
+    hostname: str | None = Field(default=None, max_length=255)
+
+
+class PackageUpdate(AgentModel):
+    name: str = Field(max_length=256)
+    current: str | None = Field(default=None, max_length=256)
+    candidate: str | None = Field(default=None, max_length=256)
+    security: bool = False
+
+
+UnitName = Annotated[str, StringConstraints(max_length=256)]
+Reason = Annotated[str, StringConstraints(max_length=512)]
+
+
+class Inventory(AgentModel):
+    updates: list[PackageUpdate] = Field(default_factory=list, max_length=5000)
+    stale_services: list[UnitName] = Field(default_factory=list, max_length=500)
+    failed_units: list[UnitName] = Field(default_factory=list, max_length=500)
+    reboot_reasons: list[Reason] = Field(default_factory=list, max_length=500)
+
+
+class EnrollRequest(AgentModel):
+    token: str = Field(min_length=1, max_length=200)
+    machine_id: str = Field(min_length=1, max_length=64)
+    hostname: str = Field(min_length=1, max_length=255)
+    facts: Facts = Field(default_factory=Facts)
+
+
+class EnrollResponse(BaseModel):
+    host_id: UUID
+    credential: str
+
+
+class CheckinRequest(AgentModel):
+    facts: Facts
+    inventory: Inventory | None = None
+
+
+class AgentTask(BaseModel):
+    id: UUID
+    task_type: str
+    parameters: dict[str, Any]
+    reboot_within_seconds: int
+
+
+class CheckinResponse(BaseModel):
+    task: AgentTask | None = None
+    inventory_requested: bool = False
+
+
+class TaskResultRequest(AgentModel):
+    status: Literal["succeeded", "failed"]
+    error: str | None = None
+    result: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("error")
+    @classmethod
+    def keep_error_tail(cls, value: str | None) -> str | None:
+        return value[-MAX_ERROR_CHARS:] if value else value
+
+    @field_validator("result")
+    @classmethod
+    def bounded_result(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if len(json.dumps(value).encode()) > MAX_RESULT_BYTES:
+            raise ValueError("result is larger than 256 KiB")
+        return value
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class PatchModel(StrictModel):
+    @model_validator(mode="before")
+    @classmethod
+    def reject_null(cls, data: Any) -> Any:
+        if isinstance(data, dict) and any(value is None for value in data.values()):
+            raise ValueError("null is not allowed")
+        return data
+
+
+class NoParameters(StrictModel):
+    pass
+
+
+class ApplyPatchesParameters(StrictModel):
+    scope: Literal["security", "all"] = "security"
+    restart_services: StrictBool = True
+    reboot: Literal["never", "if_required"] = "never"
+
+
+TaskType = Literal["refresh_inventory", "apply_patches", "restart_services", "reboot"]
+TASK_PARAMETERS: dict[str, type[StrictModel]] = {
+    "refresh_inventory": NoParameters,
+    "apply_patches": ApplyPatchesParameters,
+    "restart_services": NoParameters,
+    "reboot": NoParameters,
+}
+
+
+class HostTaskCreate(StrictModel):
+    task_type: TaskType
+    parameters: dict[str, Any] = Field(default_factory=dict, max_length=10)
+    expires_in_minutes: StrictInt = Field(default=60, ge=5, le=1440)
+
+    @model_validator(mode="after")
+    def validate_parameters(self) -> "HostTaskCreate":
+        model = TASK_PARAMETERS[self.task_type]
+        self.parameters = model.model_validate(self.parameters).model_dump()
+        return self
+
+
+class EnrollmentTokenCreate(StrictModel):
+    label: Name
+    host_group: Name
+    ring: Ring = 0
+    expires_in_minutes: StrictInt = Field(default=60, ge=5, le=1440)
+
+
+class EnrollmentTokenOut(BaseModel):
+    id: UUID
+    token: str
+    label: str
+    host_group: str
+    ring: int
+    expires_at: UtcDatetime
+
+
+class HostUpdate(PatchModel):
+    host_group: Name | None = None
+    ring: Ring | None = None
+
+
+class HostOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    machine_id: str
+    hostname: str
+    host_group: str
+    ring: int
+    status: str
+    os_id: str | None
+    os_name: str | None
+    os_version: str | None
+    kernel: str | None
+    arch: str | None
+    agent_version: str | None
+    last_seen_at: UtcDatetime | None
+    inventory_at: UtcDatetime | None
+    pending_updates: int
+    security_updates: int
+    reboot_required: bool
+    created_at: UtcDatetime
+    offline: bool = False
+
+
+class HostDetailOut(HostOut):
+    boot_id: str | None
+    inventory: dict[str, Any]
+
+
+class HostSummaryOut(BaseModel):
+    total: int
+    active: int
+    revoked: int
+    offline: int
+    stale_inventory: int
+    reboot_required: int
+    with_security_updates: int
+    active_tasks: int
+    failed_tasks_24h: int
+    halted_policies: int
+    actions_enabled: bool
+
+
+class HostTaskOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    host_id: UUID
+    hostname: str | None = None
+    policy_id: UUID | None
+    task_type: str
+    parameters: dict[str, Any]
+    status: str
+    expires_at: UtcDatetime
+    dispatched_at: UtcDatetime | None
+    completed_at: UtcDatetime | None
+    result: dict[str, Any]
+    error: str | None
+    created_by: str
+    created_at: UtcDatetime
+
+
+WindowDay = Annotated[StrictInt, Field(ge=0, le=6)]
+Scope = Literal["security", "all"]
+RebootMode = Literal["never", "if_required"]
+StartMinute = Annotated[StrictInt, Field(ge=0, le=1439)]
+Duration = Annotated[StrictInt, Field(ge=30, le=1440)]
+Limit = Annotated[StrictInt, Field(ge=1, le=100)]
+Soak = Annotated[StrictInt, Field(ge=0, le=1439)]
+
+
+def _unique_days(value: list[int] | None) -> list[int] | None:
+    return None if value is None else sorted(set(value))
+
+
+WindowDays = Annotated[list[WindowDay], Field(max_length=7), AfterValidator(_unique_days)]
+
+
+class PatchPolicyCreate(StrictModel):
+    name: Name
+    host_group: Name
+    enabled: StrictBool = False
+    scope: Scope = "security"
+    window_days: WindowDays = Field(default_factory=list)
+    window_start_minute: StartMinute = 0
+    window_duration_minutes: Duration = 180
+    restart_services: StrictBool = True
+    reboot: RebootMode = "never"
+    max_concurrent: Limit = 1
+    max_failures: Limit = 1
+    soak_minutes: Soak = 30
+
+    @model_validator(mode="after")
+    def soak_fits_window(self) -> "PatchPolicyCreate":
+        if self.soak_minutes >= self.window_duration_minutes:
+            raise ValueError("soak_minutes must be shorter than window_duration_minutes")
+        return self
+
+
+class PatchPolicyUpdate(PatchModel):
+    name: Name | None = None
+    host_group: Name | None = None
+    enabled: StrictBool | None = None
+    scope: Scope | None = None
+    window_days: WindowDays | None = None
+    window_start_minute: StartMinute | None = None
+    window_duration_minutes: Duration | None = None
+    restart_services: StrictBool | None = None
+    reboot: RebootMode | None = None
+    max_concurrent: Limit | None = None
+    max_failures: Limit | None = None
+    soak_minutes: Soak | None = None
+
+
+class RunNowRequest(StrictModel):
+    duration_minutes: Duration = 180
+
+
+class PatchPolicyOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    name: str
+    host_group: str
+    enabled: bool
+    scope: str
+    window_days: list[int]
+    window_start_minute: int
+    window_duration_minutes: int
+    restart_services: bool
+    reboot: str
+    max_concurrent: int
+    max_failures: int
+    soak_minutes: int
+    override_started_at: UtcDatetime | None
+    override_until: UtcDatetime | None
+    halted_at: UtcDatetime | None
+    halt_reason: str | None
+    resumed_at: UtcDatetime | None
+    created_at: UtcDatetime
+    updated_at: UtcDatetime

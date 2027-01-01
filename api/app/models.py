@@ -15,6 +15,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -444,4 +445,111 @@ class AuditLog(Base):
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=now_utc, index=True
+    )
+
+
+class Host(Base):
+    __tablename__ = "hosts"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    machine_id: Mapped[str] = mapped_column(String(64), unique=True)
+    hostname: Mapped[str] = mapped_column(String(255))
+    host_group: Mapped[str] = mapped_column(String(100), index=True)
+    ring: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="active")
+    credential_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    os_id: Mapped[str | None] = mapped_column(String(100))
+    os_name: Mapped[str | None] = mapped_column(String(255))
+    os_version: Mapped[str | None] = mapped_column(String(100))
+    kernel: Mapped[str | None] = mapped_column(String(255))
+    arch: Mapped[str | None] = mapped_column(String(100))
+    agent_version: Mapped[str | None] = mapped_column(String(100))
+    boot_id: Mapped[str | None] = mapped_column(String(100))
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    inventory_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    pending_updates: Mapped[int] = mapped_column(Integer, default=0)
+    security_updates: Mapped[int] = mapped_column(Integer, default=0)
+    reboot_required: Mapped[bool] = mapped_column(Boolean, default=False)
+    inventory: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    offline_alerted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    inventory_alerted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now_utc, onupdate=now_utc
+    )
+
+
+class HostEnrollmentToken(Base):
+    __tablename__ = "host_enrollment_tokens"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    label: Mapped[str] = mapped_column(String(100))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    host_group: Mapped[str] = mapped_column(String(100))
+    ring: Mapped[int] = mapped_column(Integer, default=0)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    host_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("hosts.id"))
+    created_by: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
+class PatchPolicy(Base):
+    __tablename__ = "patch_policies"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    host_group: Mapped[str] = mapped_column(String(100), unique=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    scope: Mapped[str] = mapped_column(String(20), default="security")
+    window_days: Mapped[list[int]] = mapped_column(JSON, default=list)
+    window_start_minute: Mapped[int] = mapped_column(Integer, default=0)
+    window_duration_minutes: Mapped[int] = mapped_column(Integer, default=180)
+    restart_services: Mapped[bool] = mapped_column(Boolean, default=True)
+    reboot: Mapped[str] = mapped_column(String(20), default="never")
+    max_concurrent: Mapped[int] = mapped_column(Integer, default=1)
+    max_failures: Mapped[int] = mapped_column(Integer, default=1)
+    soak_minutes: Mapped[int] = mapped_column(Integer, default=30)
+    override_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    override_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    halted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    halt_reason: Mapped[str | None] = mapped_column(Text)
+    resumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now_utc, onupdate=now_utc
+    )
+
+
+class HostTask(Base):
+    __tablename__ = "host_tasks"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    host_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("hosts.id"), index=True
+    )
+    policy_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("patch_policies.id"), index=True
+    )
+    task_type: Mapped[str] = mapped_column(String(50))
+    parameters: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(20), default="queued")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    result: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now_utc, index=True
+    )
+
+    __table_args__ = (
+        Index(
+            "uq_host_tasks_active",
+            "host_id",
+            unique=True,
+            postgresql_where=text("status IN ('queued', 'dispatched')"),
+            sqlite_where=text("status IN ('queued', 'dispatched')"),
+        ),
     )

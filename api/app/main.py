@@ -4,6 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from api.app.config import get_settings
 from api.app.errors import install_exception_handlers
 from api.app.routers import (
+    agent,
     ai_fix,
     application_detection,
     applications,
@@ -17,6 +18,8 @@ from api.app.routers import (
     findings,
     governance,
     github,
+    host_tasks,
+    hosts,
     integrations,
     isolated_lane,
     job_health,
@@ -25,6 +28,7 @@ from api.app.routers import (
     maintenance,
     notifications,
     operations,
+    patch_policies,
     quality,
     remediation,
     remediation_actions,
@@ -49,6 +53,7 @@ from api.app.routers import (
 
 app = FastAPI(title="Watchtower Maintenance API", version="0.1.0")
 install_exception_handlers(app)
+app.add_middleware(agent.AgentBodyLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=get_settings().cors_allowed_origin_list,
@@ -99,6 +104,10 @@ app.include_router(sla.router, prefix=api_prefix)
 app.include_router(kpis.router, prefix=api_prefix)
 app.include_router(operations.router, prefix=api_prefix)
 app.include_router(rollout.router, prefix=api_prefix)
+app.include_router(agent.router, prefix=api_prefix)
+app.include_router(hosts.router, prefix=api_prefix)
+app.include_router(host_tasks.router, prefix=api_prefix)
+app.include_router(patch_policies.router, prefix=api_prefix)
 
 
 @app.get("/healthz")

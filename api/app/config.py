@@ -41,6 +41,10 @@ class Settings(BaseSettings):
     worker_network_restricted: bool = False
     worker_cpu_limit: float = 2.0
     worker_memory_limit_mb: int = 2048
+    fleet_actions_enabled: bool = False
+    fleet_task_timeout_minutes: int = Field(default=180, ge=1)
+    fleet_offline_after_minutes: int = Field(default=20, ge=1)
+    fleet_tick_seconds: int = Field(default=60, ge=1)
 
     @field_validator("scan_scheduler_limit", mode="before")
     @classmethod
