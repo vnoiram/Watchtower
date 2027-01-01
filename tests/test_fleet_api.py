@@ -637,7 +637,8 @@ def test_deeply_nested_body_is_not_a_server_error(env, depth):
     response = env.client.post(
         "/v1/agent/enroll", content=body, headers={"Content-Type": "application/json"}
     )
-    assert response.status_code == 422
+    # Python 3.11 hits its recursion limit while parsing the deeper body: FastAPI answers 400.
+    assert response.status_code in (400, 422)
 
 
 def test_dispatched_task_past_expiry_is_not_redelivered(env):

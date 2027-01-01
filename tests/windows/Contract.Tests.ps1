@@ -46,7 +46,9 @@ Describe 'tower contract' -Skip:$script:NoTower {
             param([string]$Method, [string]$Path, $Body)
             $options = @{ Method = $Method; Uri = "$($script:Tower)/v1$Path"; Headers = $script:Admin }
             if ($null -ne $Body) { $options['Body'] = ConvertTo-Json $Body -Depth 5; $options['ContentType'] = 'application/json' }
-            Invoke-RestMethod @options
+            # Not Invoke-RestMethod: 5.1 reads JSON without a charset as Latin-1.
+            $response = Invoke-WebRequest @options -UseBasicParsing
+            ConvertFrom-Json ([System.Text.Encoding]::UTF8.GetString($response.RawContentStream.ToArray()))
         }
         function New-Token {
             (Invoke-Admin Post '/hosts/enrollment-tokens' @{ label = 'contract'; host_group = 'win'; ring = 0 }).token

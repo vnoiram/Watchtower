@@ -45,10 +45,13 @@ Describe 'ACL rules' {
         $info.Rules.Count | Should -Be 1
         Test-WtPrivateAcl $info | Should -BeTrue
     }
-    It 'detects a symbolic link' {
+    It 'detects a link' {
+        # Windows: a junction, which any user can create and needs no elevation. Elsewhere there
+        # are only symbolic links.
+        $type = if ($env:OS -eq 'Windows_NT') { 'Junction' } else { 'SymbolicLink' }
         $target = New-Item -ItemType Directory (Join-Path $TestDrive 'target')
         $link = Join-Path $TestDrive 'link'
-        $null = New-Item -ItemType SymbolicLink -Path $link -Target $target.FullName
+        $null = New-Item -ItemType $type -Path $link -Target $target.FullName
         (Get-WtPathInfo $link).IsReparsePoint | Should -BeTrue
         (Get-WtPathInfo $target.FullName).IsReparsePoint | Should -BeFalse
         Get-WtPathInfo (Join-Path $TestDrive 'absent') | Should -BeNullOrEmpty
@@ -244,6 +247,8 @@ Describe 'verify.ps1' {
         Should -Invoke Initialize-WtDataDirectory -Times 0
         Should -Invoke -ModuleName WatchtowerAgent Invoke-WtShutdown -Times 0
     }
+    # The fake tower is an HttpListener on 127.0.0.1: on Windows this and the next test need an
+    # elevated shell, as verify.ps1 -Apply itself does.
     It 'runs a real cycle against its fake tower over loopback' {
         $output = & $script:Verify -Apply -Force -WorkDir $global:Wt.Dir
         $output -join "`n" | Should -Match '\[PASS\] update cycle'
