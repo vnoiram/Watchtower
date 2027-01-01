@@ -18,7 +18,16 @@ from sqlalchemy.orm import sessionmaker
 from api.app.config import Settings, get_settings
 from api.app.database import Base, get_db
 from api.app.main import app
-from api.app.models import Host, HostTask, now_utc
+from api.app.models import (
+    AdvisoryFix,
+    Host,
+    HostExposure,
+    HostTask,
+    KevEntry,
+    Notification,
+    PatchPolicy,
+    now_utc,
+)
 from api.app.services import fleet
 
 URL = os.environ.get("TEST_POSTGRES_URL")
@@ -300,3 +309,72 @@ def test_simultaneous_checkins_expire_a_stale_dispatched_task_once(sessions, att
             text("SELECT count(*) FROM audit_logs WHERE action = 'host_task.expire'")
         )
     assert expiries == 1
+
+
+@pytest.mark.parametrize("attempt", range(3))
+def test_simultaneous_ticks_alert_and_open_urgent_once(sessions, attempt):
+    now = now_utc()
+    settings = Settings(
+        _env_file=None,
+        fleet_actions_enabled=True,
+        slack_webhook_url="https://hooks.example.com/x",
+        discord_webhook_url=None,
+    )
+    with sessions() as db:
+        db.add(
+            KevEntry(
+                cve="CVE-2026-1000",
+                vendor="v",
+                product="p",
+                name="n",
+                date_added=now.date(),
+            )
+        )
+        db.add(
+            AdvisoryFix(
+                cve="CVE-2026-1000",
+                platform="Debian:12",
+                package="openssl",
+                fixed_version="1.0-2",
+            )
+        )
+        update = {"name": "openssl", "current": "1.0-1", "candidate": "1.0-2", "security": True}
+        for name in ("a", "b"):
+            db.add(
+                Host(
+                    machine_id=name,
+                    hostname=name,
+                    host_group="web",
+                    credential_hash=fleet.hash_secret(name),
+                    os_id="debian",
+                    os_version="12",
+                    inventory={"updates": [update]},
+                    inventory_at=now,
+                    last_seen_at=now,
+                    security_updates=1,
+                )
+            )
+        # No window of its own: only the urgent one can hand out work.
+        db.add(
+            PatchPolicy(
+                name="web",
+                host_group="web",
+                enabled=True,
+                kev_action="apply",
+                window_days=[],
+                max_concurrent=2,
+            )
+        )
+        db.commit()
+
+    def tick(_):
+        with sessions() as db:
+            fleet.run_tick(db, now_utc(), settings)
+
+    concurrently(tick)
+    tick(0)
+    with sessions() as db:
+        kinds = [n.metadata_json["notification_kind"] for n in db.scalars(select(Notification))]
+        assert sorted(kinds) == ["fleet_kev_exposure"] * 2 + ["fleet_policy_urgent"]
+        assert db.scalar(select(func.count()).select_from(HostExposure)) == 2
+        assert db.scalar(select(func.count()).select_from(HostTask)) == 2

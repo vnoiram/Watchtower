@@ -13,7 +13,7 @@ from api.app.database import get_db
 from api.app.deps import Principal, get_principal, require_role
 from api.app.errors import problem
 from api.app.pagination import apply_cursor, split_page
-from api.app.services import fleet
+from api.app.services import exposure, fleet
 from api.app.services.audit import audit
 
 router = APIRouter(prefix="/hosts", tags=["hosts"])
@@ -62,6 +62,7 @@ def list_hosts(
     group: str | None = Query(default=None, max_length=100, pattern=NO_NUL),
     status: str | None = Query(default=None, max_length=20, pattern=NO_NUL),
     offline: bool | None = None,
+    kev: bool | None = None,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     _: Principal = Depends(get_principal),
@@ -80,6 +81,11 @@ def list_hosts(
             )
         else:
             stmt = stmt.where(models.Host.last_seen_at > cutoff)
+    if kev is not None:
+        stmt = stmt.where(
+            models.Host.status == fleet.HOST_ACTIVE,
+            models.Host.kev_count > 0 if kev else models.Host.kev_count == 0,
+        )
     rows, next_cursor = split_page(
         list(db.scalars(apply_cursor(stmt, models.Host, cursor, limit))), limit
     )
@@ -103,6 +109,7 @@ def host_summary(
     def count(model, *conditions) -> int:
         return db.scalar(select(func.count()).select_from(model).where(*conditions))
 
+    intel = exposure.intel_status(db, now, fleet.aware, settings.kev_sync_enabled)
     return schemas_fleet.HostSummaryOut(
         total=count(host),
         active=count(host, active),
@@ -117,7 +124,19 @@ def host_summary(
         ),
         halted_policies=count(policy, policy.halted_at.is_not(None)),
         actions_enabled=settings.fleet_actions_enabled,
+        with_kev=count(host, active, host.kev_count > 0),
+        kev_sync_enabled=intel["kev_sync_enabled"],
+        kev_data_stale=intel["stale"],
     )
+
+
+@router.get("/intel-status", response_model=schemas_fleet.IntelStatusOut)
+def intel_status(
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    _: Principal = Depends(get_principal),
+):
+    return exposure.intel_status(db, models.now_utc(), fleet.aware, settings.kev_sync_enabled)
 
 
 @router.post("/enrollment-tokens", response_model=schemas_fleet.EnrollmentTokenOut, status_code=201)
@@ -169,7 +188,26 @@ def get_host(
     host = db.get(models.Host, host_id)
     if host is None:
         raise problem(404, "Not Found", "Host not found")
-    return _host_out(host, settings, schemas_fleet.HostDetailOut)
+    out = _host_out(host, settings, schemas_fleet.HostDetailOut)
+    found, kev = models.HostExposure, models.KevEntry
+    rows = db.execute(
+        select(found, kev)
+        .join(kev, kev.cve == found.cve)
+        .where(found.host_id == host.id)
+        .order_by(kev.due_date.asc().nulls_last(), found.cve)
+    )
+    out.exposures = [
+        schemas_fleet.ExposureOut(
+            cve=row.cve,
+            package=row.package,
+            first_seen_at=row.first_seen_at,
+            name=entry.name,
+            due_date=entry.due_date,
+            ransomware=entry.ransomware,
+        )
+        for row, entry in rows
+    ]
+    return out
 
 
 @router.patch("/{host_id}", response_model=schemas_fleet.HostOut)

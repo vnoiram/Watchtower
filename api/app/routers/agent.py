@@ -6,7 +6,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header
 from fastapi.responses import JSONResponse
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -209,6 +209,10 @@ def enroll(payload: schemas_fleet.EnrollRequest, db: Session = Depends(get_db)):
     host.inventory_at = None
     host.pending_updates = 0
     host.security_updates = 0
+    host.kev_count = 0
+    host.exposures_at = None
+    if reused:
+        db.execute(delete(models.HostExposure).where(models.HostExposure.host_id == host.id))
     try:
         db.flush()
     except IntegrityError as exc:

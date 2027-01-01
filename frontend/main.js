@@ -3436,6 +3436,12 @@ function fleetWindow(policy) {
   return `${days} ${clock} +${policy.window_duration_minutes}m`;
 }
 
+function fleetPolicyState(policy) {
+  if (policy.halted_at) return "halted";
+  if (!policy.enabled) return "disabled";
+  return policy.urgent_until && new Date(policy.urgent_until) > new Date() ? "urgent" : "enabled";
+}
+
 function renderFleetSummary(summary) {
   const cards = [
     ["Active hosts", summary.active, ""],
@@ -3443,6 +3449,12 @@ function renderFleetSummary(summary) {
     ["Stale inventory", summary.stale_inventory, summary.stale_inventory ? "danger" : ""],
     ["With security updates", summary.with_security_updates, summary.with_security_updates ? "warn" : ""],
     ["Reboot required", summary.reboot_required, summary.reboot_required ? "warn" : ""],
+    ["Exploited CVEs pending", summary.with_kev, summary.with_kev ? "danger" : ""],
+    [
+      "KEV data",
+      !summary.kev_sync_enabled ? "off" : summary.kev_data_stale ? "stale" : "current",
+      summary.kev_data_stale ? "danger" : "",
+    ],
     ["Failed tasks (24h)", summary.failed_tasks_24h, summary.failed_tasks_24h ? "danger" : ""],
     ["Halted policies", summary.halted_policies, summary.halted_policies ? "danger" : ""],
     ["Fleet actions", summary.actions_enabled ? "on" : "off", ""],
@@ -3467,7 +3479,7 @@ async function loadFleet() {
     renderFleetSummary(summary);
     renderFleetRows(
       fleetHosts,
-      7,
+      8,
       hosts.items.map((host) => [
         host.hostname,
         `${host.host_group} / ${host.ring}`,
@@ -3475,6 +3487,7 @@ async function loadFleet() {
         host.status === "active" && host.offline ? "offline" : host.status,
         `${host.security_updates} / ${host.pending_updates}`,
         host.reboot_required ? "required" : "-",
+        host.kev_count || "-",
         fleetTime(host.last_seen_at),
       ]),
       "No hosts enrolled",
@@ -3485,7 +3498,7 @@ async function loadFleet() {
       policies.items.map((policy) => [
         policy.name,
         policy.host_group,
-        policy.halted_at ? "halted" : policy.enabled ? "enabled" : "disabled",
+        fleetPolicyState(policy),
         fleetWindow(policy),
         `${policy.scope} / ${policy.reboot}`,
         policy.halt_reason || "-",
@@ -3506,7 +3519,7 @@ async function loadFleet() {
     );
   } catch (error) {
     fleetSummary.innerHTML = "";
-    renderFleetRows(fleetHosts, 7, [], `Unable to load fleet hosts: ${error.message}`);
+    renderFleetRows(fleetHosts, 8, [], `Unable to load fleet hosts: ${error.message}`);
     renderFleetRows(fleetPolicies, 6, [], "Unable to load patch policies");
     renderFleetRows(fleetTasks, 5, [], "Unable to load fleet tasks");
   }

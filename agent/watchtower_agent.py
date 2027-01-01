@@ -24,7 +24,7 @@ import urllib.parse
 import uuid
 import xml.etree.ElementTree as ElementTree
 
-AGENT_VERSION = "0.1.0"
+AGENT_VERSION = "0.2.0"
 OWN_UNIT = "watchtower-agent.service"
 OWN_RC_SERVICE = "watchtower-agent"
 
@@ -109,6 +109,7 @@ DAEMON_RUN_LIMIT = 3 * 3600
 MAX_BODY = 1024 * 1024
 MAX_RESPONSE = 1024 * 1024
 MAX_UPDATES = 5000
+MAX_CVES = 2000
 MAX_UNITS = 500
 MAX_RESULT = 256 * 1024
 MAX_OUTPUT = 8 * 1024
@@ -136,6 +137,7 @@ COMMAND_ENV = {
 
 CREDENTIAL_RE = re.compile(r"[A-Za-z0-9._~+/=-]{1,256}\Z")
 TASK_ID_RE = re.compile(r"[A-Za-z0-9-]{1,64}\Z")
+CVE_RE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,19}")
 USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s'\"]*@")
 
 
@@ -602,6 +604,43 @@ def parse_apt_policy(text):
     return found
 
 
+def parse_dpkg_status(text):
+    """Map installed binary package -> (source package, source version) from the dpkg database."""
+    found = {}
+    for stanza in text.split("\n\n"):
+        fields = dict(
+            line.split(": ", 1)
+            for line in stanza.splitlines()
+            if line.startswith(("Package: ", "Status: ", "Version: ", "Source: "))
+        )
+        name, version = fields.get("Package"), fields.get("Version")
+        if name and version and fields.get("Status", "").endswith(" installed"):
+            found[name] = source_of(fields, name, version)
+    return found
+
+
+def source_of(fields, name, version):
+    # "Source:" is left out when it equals the package, its version when that does too.
+    source, _, source_version = fields.get("Source", name).partition(" ")
+    return source, source_version.strip("()") or version
+
+
+def parse_apt_show(text):
+    """Map (binary package, version) -> (source package, source version) from "apt-cache show"."""
+    found = {}
+    for stanza in text.split("\n\n"):
+        fields = dict(
+            line.split(": ", 1)
+            for line in stanza.splitlines()
+            if line.startswith(("Package: ", "Version: ", "Source: "))
+        )
+        name, version = fields.get("Package"), fields.get("Version")
+        if not name or not version:
+            continue
+        found.setdefault((name, version), source_of(fields, name, version))
+    return found
+
+
 class AptBackend:
     name = "apt"
     ENV = {
@@ -620,8 +659,9 @@ class AptBackend:
         "DPkg::Lock::Timeout=300",
     ]
 
-    def __init__(self, run, sleep=time.sleep):
+    def __init__(self, run, paths=None, sleep=time.sleep):
         self.run = run
+        self.paths = paths or Paths()
         self.sleep = sleep
 
     def _apt(self, args, timeout):
@@ -665,10 +705,34 @@ class AptBackend:
 
     def list_updates(self):
         self.refresh()
-        return [
+        updates = [
             {key: item[key] for key in ("name", "current", "candidate", "security")}
             for item in self.pending()
         ]
+        if updates:
+            self.add_sources(updates)
+        return updates
+
+    def add_sources(self, updates):
+        """Advisories name source packages, which may be versioned unlike their binaries."""
+        installed = parse_dpkg_status(read_text(self.paths("/var/lib/dpkg/status")))
+        if not installed:
+            return
+        candidates = {}
+        for start in range(0, len(updates), 500):
+            wanted = [
+                "%s=%s" % (item["name"], item["candidate"]) for item in updates[start : start + 500]
+            ]
+            result = self.run(["apt-cache", "show"] + wanted, QUERY_TIMEOUT, self.ENV)
+            candidates.update(parse_apt_show(result.stdout))
+        for item in updates:
+            name = item["name"].split(":")[0]
+            current = installed.get(name)
+            candidate = candidates.get((name, item["candidate"]))
+            if current:
+                item["source"], item["source_current"] = current
+            if candidate:
+                item["source"], item["source_candidate"] = candidate
 
     def upgrade(self, scope):
         """Return (error or None, output, number of packages targeted)."""
@@ -758,6 +822,58 @@ def parse_check_update(text):
     return found
 
 
+def split_nevra(text):
+    """("name.arch", "[epoch:]version-release") of a package file name."""
+    stem, _, arch = text.rpartition(".")
+    parts = stem.rsplit("-", 2)
+    if arch not in RPM_ARCHES or len(parts) != 3:
+        return None
+    return "%s.%s" % (parts[0], arch), "%s-%s" % (parts[1], parts[2])
+
+
+def parse_updateinfo_cves(text):
+    """Map "name.arch" -> CVE ids from dnf4 "updateinfo list cves"."""
+    found = {}
+    for line in text.splitlines():
+        words = line.split()
+        if len(words) != 3 or not CVE_RE.fullmatch(words[0]):
+            continue
+        package = split_nevra(words[2])
+        if package:
+            found.setdefault(package[0], set()).add(words[0])
+    return found
+
+
+def parse_advisory_cves(text):
+    """The same from dnf5 "advisory info --json", or None when it is something else.
+
+    Fedora has no CVE references: the ids are only in bug titles and descriptions.
+    """
+    try:
+        advisories = json.loads(text)
+        found = {}
+        for advisory in advisories.values():
+            texts = [advisory.get("Title"), advisory.get("Description")]
+            for reference in advisory.get("references") or []:
+                texts += [reference.get("Id"), reference.get("Title")]
+            cves = set(CVE_RE.findall(" ".join(str(value) for value in texts)))
+            if not cves:
+                continue
+            for nevra in (advisory.get("collections") or {}).get("packages") or []:
+                package = split_nevra(str(nevra))
+                if package:
+                    found.setdefault(package[0], set()).update(cves)
+    except (ValueError, AttributeError, TypeError, RecursionError):
+        return None
+    return found
+
+
+def add_cves(update, cves):
+    # Newest first, so that the least likely to matter are cut.
+    if cves:
+        update["cves"] = sorted(cves, reverse=True)[:MAX_CVES]
+
+
 def version_key(version):
     """Approximate rpm/kernel version ordering: numbers numerically, letters after nothing."""
     return [
@@ -824,6 +940,27 @@ class DnfBackend:
         return versions
 
     def list_updates(self):
+        updates = self._updates()
+        if updates:
+            cves = self._cves()
+            for item in updates:
+                add_cves(item, cves.get(item["name"]))
+        return updates
+
+    def _cves(self):
+        argv = ["dnf", "-q", "advisory", "info", "--updates", "--security", "--json"]
+        result = self.run(argv, QUERY_TIMEOUT)
+        found = parse_advisory_cves(result.stdout) if result.returncode == 0 else None
+        if found is not None:
+            return found
+        # dnf4 has no "advisory" command.
+        result = self.run(["dnf", "-q", "updateinfo", "list", "--updates", "cves"], QUERY_TIMEOUT)
+        if result.returncode != 0:
+            log("CVE ids of the updates are unavailable")
+            return {}
+        return parse_updateinfo_cves(result.stdout)
+
+    def _updates(self):
         available = self._check_update(["--refresh"])
         if not available:
             return []
@@ -854,7 +991,7 @@ class DnfBackend:
                 if repaired.returncode != 0 or repaired.timed_out:
                     error = "could not repair the interrupted package state (exit %s)"
                     return error % repaired.returncode, output, 0
-        updates = self.list_updates()
+        updates = self._updates()
         if scope == "security":
             updates = [item for item in updates if item["security"]]
         if not updates:
@@ -936,13 +1073,21 @@ class ZypperBackend:
             for item in self._xml(["list-updates"]).iter("update")
             if item.get("kind") == "package"
         ]
-        updates += [
-            update_entry("patch:" + item.get("name", ""), None, item.get("edition", ""), True)
-            for item in self._xml(["list-patches"]).iter("update")
-            if item.get("kind") == "patch"
-            and item.get("category") == "security"
-            and item.get("status") == "needed"
-        ]
+        for item in self._xml(["list-patches"]).iter("update"):
+            if (
+                item.get("kind") != "patch"
+                or item.get("category") != "security"
+                or item.get("status") != "needed"
+            ):
+                continue
+            update = update_entry(
+                "patch:" + item.get("name", ""), None, item.get("edition", ""), True
+            )
+            issues = (
+                issue.get("id", "") for issue in item.iter("issue") if issue.get("type") == "cve"
+            )
+            add_cves(update, {issue for issue in issues if CVE_RE.fullmatch(issue)})
+            updates.append(update)
         return updates
 
     def _dist_upgrade_plan(self):
@@ -1142,6 +1287,18 @@ def parse_apk_version(text):
     return [update_entry(m.group(1), m.group(2), m.group(3), True) for m in matches if m]
 
 
+def parse_apk_origins(text):
+    """Map package -> the source package (origin) it was built from, from the installed db."""
+    found = {}
+    name = None
+    for line in text.splitlines():
+        if line.startswith("P:"):
+            name = line[2:]
+        elif line.startswith("o:") and name:
+            found[name] = line[2:]
+    return found
+
+
 class ApkBackend:
     name = "apk"
     hook_failed = False
@@ -1166,7 +1323,12 @@ class ApkBackend:
 
     def list_updates(self):
         self.refresh()
-        return self.pending()
+        updates = self.pending()
+        origins = parse_apk_origins(read_text(self.paths("/lib/apk/db/installed")))
+        for item in updates:
+            if item["name"] in origins:
+                item["source"] = origins[item["name"]]
+        return updates
 
     def upgrade(self, scope):
         self.refresh()
@@ -1427,7 +1589,7 @@ class Host:
         release = self.os_release()
         self._check_supported(release)
         factories = {
-            "apt": (("/usr/bin/apt-get",), lambda: AptBackend(self.run)),
+            "apt": (("/usr/bin/apt-get",), lambda: AptBackend(self.run, self.paths)),
             "dnf": (("/usr/bin/dnf",), lambda: DnfBackend(self.run)),
             "zypper": (
                 ("/usr/bin/zypper",),
@@ -1651,30 +1813,47 @@ def clip(items):
     return [str(item)[:MAX_NAME] for item in items[:MAX_UNITS]]
 
 
+def clip_update(item):
+    clipped = {
+        "name": item["name"][:MAX_NAME],
+        "current": None if item["current"] is None else item["current"][:MAX_NAME],
+        "candidate": item["candidate"][:MAX_NAME],
+        "security": item["security"],
+    }
+    for key in ("source", "source_current", "source_candidate"):
+        if item.get(key):
+            clipped[key] = item[key][:MAX_NAME]
+    if item.get("cves"):
+        clipped["cves"] = item["cves"][:MAX_CVES]
+    return clipped
+
+
 def checkin_body(facts, inventory=None):
     """Encode a checkin, trimming the inventory until it fits the server limits."""
     if inventory is None:
         return json.dumps({"facts": facts}).encode()
     updates = sorted(inventory["updates"], key=lambda item: (not item["security"], item["name"]))
-    updates = [
-        {
-            "name": item["name"][:MAX_NAME],
-            "current": None if item["current"] is None else item["current"][:MAX_NAME],
-            "candidate": item["candidate"][:MAX_NAME],
-            "security": item["security"],
-        }
-        for item in updates[:MAX_UPDATES]
-    ]
+    updates = [clip_update(item) for item in updates[:MAX_UPDATES]]
     trimmed = {
         "updates": updates,
         "stale_services": clip(inventory["stale_services"]),
         "failed_units": clip(inventory["failed_units"]),
         "reboot_reasons": clip(inventory["reboot_reasons"]),
     }
+    cve_limit = MAX_CVES
     while True:
         body = json.dumps({"facts": facts, "inventory": trimmed}).encode()
         if len(body) <= MAX_BODY:
             return body
+        # CVE lists only serve prioritisation, so they give way before any update does.
+        if cve_limit:
+            cve_limit //= 4
+            for item in trimmed["updates"]:
+                if "cves" in item:
+                    item["cves"] = item["cves"][:cve_limit]
+                    if not item["cves"]:
+                        del item["cves"]
+            continue
         # Security updates sort first, so the tail is the least important part.
         keys = ("updates", "stale_services", "failed_units", "reboot_reasons")
         largest = max(keys, key=lambda key: len(json.dumps(trimmed[key])))

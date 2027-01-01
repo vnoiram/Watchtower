@@ -106,7 +106,7 @@ API は `/v1` 配下に namespaced されています。`.env` に `API_TOKEN` �
 
 ### 有効化の手順
 
-1. `.env` に強い `API_TOKEN` (または `API_TOKENS`) を設定し、`docker compose run --rm api alembic upgrade head` を実行して、`fleet` サービスを含むスタックを起動します。
+1. `.env` に強い `API_TOKEN` (または `API_TOKENS`) を設定し、`docker compose run --rm api alembic upgrade head` を実行して、`fleet` と `intel` サービスを含むスタックを起動します。
 2. リモートホストを管理する場合は、API の前段に TLS リバースプロキシを置いてください。compose は loopback にしか公開せず、agent は loopback 以外では HTTPS を必須とします。ホストのネットワークには `/v1/agent/` だけを公開し、それ以外の管理 API は管理端末からのみ到達できるようにしてください。
 3. 一度だけ使える登録 token を発行します (平文はこの応答でしか表示されません)。
 
@@ -152,6 +152,25 @@ API は `/v1` 配下に namespaced されています。`.env` に `API_TOKEN` �
 - 失敗上限は、直近 24 時間 (かつ最後の resume 以降) に失敗した task を数えます。
 - policy の名前以外を変更すると queued の task は取り消され、新しい条件で計画し直されます。
 - task の失敗、ホストのオフライン、24 時間 inventory がないホスト (パッチ対象外になります)、policy の停止は Slack/Discord に通知されます。
+
+### 悪用が確認された脆弱性
+
+`intel` サービスは、CISA の KEV (Known Exploited Vulnerabilities) カタログと、修正版を示すデータを取得します。Debian・Ubuntu・Alpine は OSV、Arch は Arch security tracker、Windows は Microsoft の月例リリースを使います。dnf と zypper のホストは、更新の CVE 番号を自分で報告します。外部に送るのは CVE 番号とリリースの年月だけで、ホスト名やパッケージ一覧は送りません。
+
+未適用の更新が KEV の CVE を修正するホストを「露出」と扱います。ダッシュボードと `GET /v1/hosts/{id}` に一覧が出ます (`GET /v1/hosts?kev=true` で絞り込み)。新しい露出は critical で通知します。
+
+- policy の `kev_action` の既定値は `notify` です。`apply` にすると、露出したオンラインのホストがあれば、予定外でも直ちに `window_duration_minutes` の緊急枠を開きます (24 時間に 1 回まで)。緊急枠で適用するのは露出ホストだけです。直近の適用が成功しても露出が残り、再起動待ちでもないホスト (修正版が `scope` の対象外のリポジトリにある場合など) は、新しい CVE が現れるまで緊急枠の対象にしません (通常の枠では引き続き適用します)。`scope`・`restart_services`・`reboot` は policy の設定どおりなので、`reboot=if_required` では時刻を問わず再起動することがあります。ring、同時実行数、失敗上限、`FLEET_ACTIONS_ENABLED` は通常どおり有効です。
+- 取得は `KEV_SYNC_ENABLED` (既定 `true`) と `KEV_SYNC_INTERVAL_SECONDS` (既定 21600、3600 以上) で設定します。初回は 300 件ずつ照会するため数時間かかり、終わるまで一覧は不完全です。取得元が 48 時間成功していないと、ダッシュボードに警告が出ます。取得を無効にすると KEV データは off と表示され、露出の判定には取得済みのデータだけを使います。
+- 更新手順: `alembic upgrade head` を実行し、`intel` サービスを起動して、Linux の agent を入れ直してください (`agent/install.sh`)。新しい agent はソースパッケージと CVE 番号を報告します。古い agent は、パッケージ名とソースパッケージ名が一致する場合しか照合できません。
+
+次は検出できません。0 件は安全の証明ではありません。
+
+- 適用できる更新がない脆弱性 (未修正のもの、導入済みで未反映のもの。後者は「再起動が必要」で確認してください)
+- apt・apk・pacman の派生ディストリビューション (Raspbian、Linux Mint、Manjaro など)
+- ディストリビューションのパッケージ以外で導入したソフトウェア、Windows 本体以外の Microsoft 製品 (Office、Exchange、.NET など)
+- タワーが初めて取得した時点で 13 か月より前に公開されていた Windows の修正
+- advisory に CVE 番号がない dnf の更新
+- Ubuntu の FIPS・realtime 系パッケージ
 
 ### Windows ホスト
 
