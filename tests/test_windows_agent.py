@@ -23,11 +23,9 @@ import uvicorn
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from agent import watchtower_agent
 from api.app.config import Settings, get_settings
 from api.app.database import Base, get_db
 from api.app.main import app
-from scripts import operator_sign
 
 TESTS = Path(__file__).resolve().parent / "windows"
 PWSH = shlex.split(os.environ.get("WATCHTOWER_PWSH", "")) or [
@@ -180,6 +178,11 @@ def test_agent_against_the_real_tower(tower):
 
 @pytest.mark.skipif(not shutil.which("openssl"), reason="openssl is not available")
 def test_documents_of_the_signing_tool_are_accepted_by_both_agents(tmp_path):
+    # The Linux agent, whose checks the signing tool uses, cannot be imported on Windows.
+    pytest.importorskip("fcntl")
+    from agent import watchtower_agent
+    from scripts import operator_sign
+
     key, out = tmp_path / "operator.pem", tmp_path / "grant.json"
     subprocess.run(
         ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072"]
