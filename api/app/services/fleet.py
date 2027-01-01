@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -13,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from api.app.config import Settings
 from api.app.models import (
+    AgentRelease,
     Host,
     HostExposure,
     HostTask,
@@ -32,6 +34,7 @@ logger = logging.getLogger("watchtower.fleet")
 
 HOST_ACTIVE = "active"
 HOST_REVOKED = "revoked"
+VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})")
 TASK_QUEUED = "queued"
 TASK_DISPATCHED = "dispatched"
 TASK_SUCCEEDED = "succeeded"
@@ -120,6 +123,31 @@ def is_online(host: Host, now: datetime, settings: Settings) -> bool:
 def inventory_fresh(host: Host, now: datetime) -> bool:
     return host.inventory_at is not None and aware(now) - aware(host.inventory_at) <= (
         INVENTORY_MAX_AGE
+    )
+
+
+def parse_version(text: str | None) -> tuple[int, ...] | None:
+    match = VERSION_RE.fullmatch(text or "")
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def latest_release(db: Session):
+    """Version, payload and signature of the highest release, without loading any file."""
+    rows = db.execute(
+        select(AgentRelease.version, AgentRelease.payload, AgentRelease.signature)
+    ).all()
+    return max(rows, key=lambda row: parse_version(row.version), default=None)
+
+
+def wants_update(host: Host, latest: tuple[int, ...] | None, window_tasks: list[HostTask]) -> bool:
+    """Whether an update to release `latest` is still to be attempted in this window."""
+    if not latest or not host.self_update:
+        return False
+    current = parse_version(host.agent_version)
+    return (
+        current is not None
+        and current < latest
+        and not any(task.task_type == "update_agent" for task in window_tasks)
     )
 
 
@@ -546,25 +574,33 @@ def _gate_open(
     settings: Settings,
     urgent: bool,
     settled: set[UUID],
+    latest: tuple[int, ...] | None,
 ) -> bool:
     """Whether this host allows higher rings to be patched."""
     if not is_online(host, now, settings) or host.id in busy:
         return False
-    if window_tasks and window_tasks[-1].status in (TASK_FAILED, TASK_EXPIRED):
+    if any(task.status in (TASK_FAILED, TASK_EXPIRED) for task in window_tasks):
+        return False
+    if wants_update(host, latest, window_tasks):
         return False
     succeeded = [
-        aware(task.completed_at)
-        for task in window_tasks
-        if task.status == TASK_SUCCEEDED and task.completed_at
+        task for task in window_tasks if task.status == TASK_SUCCEEDED and task.completed_at
     ]
-    if succeeded:
-        return max(succeeded) + timedelta(minutes=policy.soak_minutes) <= now
+    soaked = not succeeded or (
+        max(aware(task.completed_at) for task in succeeded) + timedelta(minutes=policy.soak_minutes)
+        <= now
+    )
+    if any(task.task_type == "apply_patches" for task in succeeded):
+        return soaked
     # Without a recent inventory "nothing to do" cannot be established.
     if not inventory_fresh(host, now):
         return False
     if urgent:
-        return exposures_current(host) and (host.kev_count == 0 or host.id in settled)
-    return not has_work(host, policy)
+        done = exposures_current(host) and (host.kev_count == 0 or host.id in settled)
+    else:
+        done = not has_work(host, policy)
+    # An agent update alone does not show that the host is fine with the patches.
+    return done and soaked
 
 
 def exposures_current(host: Host) -> bool:
@@ -722,6 +758,9 @@ def plan_policy(db: Session, policy_id: UUID, now: datetime, settings: Settings)
             continue
         window_tasks.setdefault(task.host_id, []).append(task)
 
+    # Agent updates wait for a regular or run-now window.
+    release = latest_release(db) if policy.update_agent and not urgent else None
+    latest = parse_version(release.version) if release else None
     highest_open_ring = min(
         (
             host.ring
@@ -735,6 +774,7 @@ def plan_policy(db: Session, policy_id: UUID, now: datetime, settings: Settings)
                 settings=settings,
                 urgent=urgent,
                 settled=settled,
+                latest=latest,
             )
         ),
         default=None,
@@ -746,22 +786,36 @@ def plan_policy(db: Session, policy_id: UUID, now: datetime, settings: Settings)
             break
         if highest_open_ring is not None and host.ring > highest_open_ring:
             break
-        if (
-            host.id in busy
-            or host.id in window_tasks
-            or not is_online(host, now, settings)
-            or not inventory_fresh(host, now)
-            or not (host.id in targets if urgent else has_work(host, policy))
+        if host.id in busy or not is_online(host, now, settings) or not inventory_fresh(host, now):
+            continue
+        done = window_tasks.get(host.id, [])
+        if wants_update(host, latest, done):
+            task_type, parameters = "update_agent", {}
+        elif any(task.task_type == "apply_patches" for task in done) or not (
+            host.id in targets if urgent else has_work(host, policy)
         ):
             continue
-        if _create_policy_task(db, policy, host.id, window, now):
+        else:
+            task_type = "apply_patches"
+            parameters = {
+                "scope": policy.scope,
+                "restart_services": policy.restart_services,
+                "reboot": policy.reboot,
+            }
+        if _create_policy_task(db, policy, host.id, task_type, parameters, window, now):
             active_count += 1
             created += 1
     return created
 
 
 def _create_policy_task(
-    db: Session, policy: PatchPolicy, host_id: UUID, window: Window, now: datetime
+    db: Session,
+    policy: PatchPolicy,
+    host_id: UUID,
+    task_type: str,
+    parameters: dict,
+    window: Window,
+    now: datetime,
 ) -> bool:
     try:
         with db.begin_nested():
@@ -780,12 +834,8 @@ def _create_policy_task(
             task = HostTask(
                 host_id=host.id,
                 policy_id=policy.id,
-                task_type="apply_patches",
-                parameters={
-                    "scope": policy.scope,
-                    "restart_services": policy.restart_services,
-                    "reboot": policy.reboot,
-                },
+                task_type=task_type,
+                parameters=parameters,
                 expires_at=window.end,
                 created_by="fleet",
                 created_at=now,

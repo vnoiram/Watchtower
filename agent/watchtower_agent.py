@@ -26,21 +26,25 @@ import urllib.parse
 import uuid
 import xml.etree.ElementTree as ElementTree
 
-AGENT_VERSION = "0.2.0"
+AGENT_VERSION = "0.3.0"
 OWN_UNIT = "watchtower-agent.service"
 OWN_RC_SERVICE = "watchtower-agent"
 
-TASK_TYPES = ("refresh_inventory", "apply_patches", "restart_services", "reboot")
+TASK_TYPES = ("refresh_inventory", "apply_patches", "restart_services", "reboot", "update_agent")
 KNOWN_ACTIONS = ("apply_patches", "restart_services", "reboot")
 DEFAULT_ACTIONS = ["apply_patches", "restart_services"]
 DEFAULT_INVENTORY_INTERVAL = 21600
 INVENTORY_RETRY_SECONDS = 1800
 
 GRANT_TYPE = "watchtower-grant"
-MAX_GRANT_PAYLOAD = 16384
+MAX_SIGNED_PAYLOAD = 16384
 MAX_GRANT_SECONDS = 400 * 86400
 GRANT_CLOCK_SKEW = 86400
 MAX_OPERATOR_KEYS = 5
+RELEASE_TYPE = "watchtower-agent-release"
+# Base64 encoded, a release still has to fit in one response.
+MAX_RELEASE = 512 * 1024
+TRIAL_TIMEOUT = 120
 
 PROTECTED_UNITS = (
     "dbus*",
@@ -150,6 +154,8 @@ USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s'\"]*@")
 # The modulus of a 3072 to 8192 bit RSA key (a whole number of bytes) as lowercase hex.
 OPERATOR_KEY_RE = re.compile(r"[89a-f][0-9a-f]{766,2046}[13579bdf]\Z")
 BASE64_RE = re.compile(r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\Z")
+VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\Z")
+SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 # DER DigestInfo prefix of a SHA-256 hash (RFC 8017).
 SHA256_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
 
@@ -220,8 +226,8 @@ def atomic_write(path, data, mode=0o600):
     fd, temp = tempfile.mkstemp(prefix=".tmp-", dir=directory)
     try:
         os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(data)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data.encode("utf-8") if isinstance(data, str) else data)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp, path)
@@ -283,7 +289,8 @@ def parse_state(text):
             isinstance(running, dict)
             and valid_task_id(running.get("id"))
             and isinstance(running.get("task_type"), str)
-            and running.get("phase") in ("executing", "rebooting")
+            and running.get("phase") in ("executing", "rebooting", "updating")
+            and (running["phase"] != "updating" or isinstance(running.get("target_version"), str))
             and isinstance(running.get("boot_id"), str)
             and isinstance(running.get("failed_before"), list)
             and all(isinstance(unit, str) for unit in running["failed_before"])
@@ -337,7 +344,7 @@ def save_state(paths, state):
     atomic_write(paths.state, json.dumps(state))
 
 
-# ---------------------------------------------------------------- operator grants
+# ---------------------------------------------------------------- signed documents
 
 
 def is_integer(value):
@@ -383,20 +390,40 @@ def verify_signature(keys, payload, signature):
     return False
 
 
-def _decode_base64(value, limit):
+def _decode_base64(value, limit, what):
     if not (isinstance(value, str) and len(value) <= (limit + 2) // 3 * 4):
-        raise AgentError("the grant is missing or too large")
+        raise AgentError("the %s is missing or too large" % what)
     if not BASE64_RE.match(value):
-        raise AgentError("the grant is not valid base64")
+        raise AgentError("the %s is not valid base64" % what)
     data = base64.b64decode(value)
     if len(data) > limit:
-        raise AgentError("the grant is too large")
+        raise AgentError("the %s is too large" % what)
     return data
 
 
-def _require_keys(value, keys):
+def open_signed(document, keys, what):
+    """The JSON of a signed document, parsed only once its signature has been verified."""
+    if document is None:
+        raise AgentError("the tower sent none")
+    _require_keys(document, ("payload", "signature"), what)
+    payload = _decode_base64(document["payload"], MAX_SIGNED_PAYLOAD, what)
+    signature = _decode_base64(document["signature"], 1024, what)
+    if not verify_signature(keys, payload, signature):
+        raise AgentError("the signature does not match any operator key")
+    try:
+        return json.loads(payload.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise AgentError("the %s is not valid JSON" % what) from None
+
+
+def _require_type(value, kind, what):
+    if not isinstance(value, dict) or value.get("type") != kind:
+        raise AgentError("the signed document is not a %s" % what)
+
+
+def _require_keys(value, keys, what="grant"):
     if not isinstance(value, dict) or set(value) != set(keys):
-        raise AgentError("the grant has missing or unknown fields")
+        raise AgentError("the %s has missing or unknown fields" % what)
 
 
 def _require_list(value, minimum, maximum, check):
@@ -431,19 +458,8 @@ def _check_rule(rule):
 
 def open_grant(document, keys):
     """The payload of a signed grant, once its signature and structure have been checked."""
-    if document is None:
-        raise AgentError("the tower sent none")
-    _require_keys(document, ("payload", "signature"))
-    payload = _decode_base64(document["payload"], MAX_GRANT_PAYLOAD)
-    signature = _decode_base64(document["signature"], 1024)
-    if not verify_signature(keys, payload, signature):
-        raise AgentError("the signature does not match any operator key")
-    try:
-        grant = json.loads(payload.decode("utf-8"))
-    except (ValueError, RecursionError):
-        raise AgentError("the grant is not valid JSON") from None
-    if not isinstance(grant, dict) or grant.get("type") != GRANT_TYPE:
-        raise AgentError("the signed document is not a grant")
+    grant = open_signed(document, keys, "grant")
+    _require_type(grant, GRANT_TYPE, "grant")
     _require_keys(grant, ("type", "groups", "issued_at", "expires_at", "rules"))
     _require_list(grant["groups"], 1, 50, valid_group)
     issued, expires = grant["issued_at"], grant["expires_at"]
@@ -453,6 +469,35 @@ def open_grant(document, keys):
         raise AgentError("the grant has an invalid validity period")
     _require_list(grant["rules"], 0, 20, _check_rule)
     return grant
+
+
+def release_version(text):
+    """Parse "x.y.z" into a tuple that compares numerically, or return None."""
+    match = VERSION_RE.match(text) if isinstance(text, str) else None
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def open_release(document, keys):
+    """The payload of a signed agent release, once its signature and structure have been checked."""
+    release = open_signed(document, keys, "release")
+    _require_type(release, RELEASE_TYPE, "release")
+    _require_keys(release, ("type", "version", "sha256", "size", "issued_at"), "release")
+    digest, size = release["sha256"], release["size"]
+    if not (
+        release_version(release["version"])
+        and isinstance(digest, str)
+        and SHA256_RE.match(digest)
+        and is_integer(size)
+        and 0 < size <= MAX_RELEASE
+        and is_integer(release["issued_at"])
+    ):
+        raise AgentError("the release has an invalid value")
+    return release
+
+
+def check_content(data, release):
+    if len(data) != release["size"] or hashlib.sha256(data).hexdigest() != release["sha256"]:
+        raise AgentError("the agent file does not match the signed size and hash")
 
 
 def window_open(window, now):
@@ -567,7 +612,13 @@ def read_operator_key(path):
 
 
 def configure(
-    paths, server_url=None, ca_file=None, allow_reboot=False, operator_key=None, grant_group=None
+    paths,
+    server_url=None,
+    ca_file=None,
+    allow_reboot=False,
+    operator_key=None,
+    grant_group=None,
+    allow_self_update=False,
 ):
     """Create or update the config file, keeping every setting that was not given."""
     data = {}
@@ -592,6 +643,11 @@ def configure(
     data.setdefault("inventory_interval_seconds", DEFAULT_INVENTORY_INTERVAL)
     if allow_reboot and "reboot" not in data["allow_actions"]:
         data["allow_actions"] = data["allow_actions"] + ["reboot"]
+    if allow_self_update:
+        if not data.get("operator_keys"):
+            raise AgentError("--allow-self-update needs --operator-key: releases are signed")
+        if "update_agent" not in data["allow_actions"]:
+            data["allow_actions"] = data["allow_actions"] + ["update_agent"]
     parse_config(data)
     ensure_dir(os.path.dirname(paths.config))
     atomic_write(paths.config, json.dumps(data, indent=2) + "\n")
@@ -2107,8 +2163,10 @@ class Agent:
         monotonic=time.monotonic,
         wall=time.time,
         sleep=time.sleep,
+        program=None,
     ):
         self.paths = paths
+        self.program = program or os.path.abspath(__file__)
         self.config = config
         self.client = client
         self.host = host
@@ -2123,7 +2181,14 @@ class Agent:
         facts = self.host.facts()
         if self.config.get("operator_keys"):
             facts["grant_group"] = self.config["grant_group"]
+        if self.self_update_allowed():
+            facts["self_update"] = True
         return facts
+
+    def self_update_allowed(self):
+        return bool(self.config.get("operator_keys")) and (
+            "update_agent" in self.config["allow_actions"]
+        )
 
     def save(self):
         save_state(self.paths, self.state)
@@ -2178,6 +2243,15 @@ class Agent:
     def resume(self):
         """Settle a task left over from an earlier process. False means: do nothing yet."""
         running = self.state["running"]
+        if running.get("task_type") == "update_agent":
+            self.discard_download()
+        if running["phase"] == "updating":
+            # Whichever file is running now says whether the swap happened.
+            if AGENT_VERSION == running["target_version"]:
+                self.finish("succeeded", None, running["result"])
+            else:
+                self.finish("failed", "the new version did not take effect", running["result"])
+            return True
         if running["phase"] == "executing":
             if running.get("task_type") == "apply_patches":
                 self.state["interrupted_upgrade"] = True
@@ -2378,13 +2452,19 @@ class Agent:
         try:
             parameters = parse_parameters(task_type, task.get("parameters"))
             error = self.execute(
-                task_type, parameters, result, received + within, task.get("grant")
+                task_type,
+                parameters,
+                result,
+                received + within,
+                task.get("grant"),
+                task.get("release"),
             )
         except AgentError as exc:
             error = str(exc)
         except Exception as exc:  # any failure must end as a reported result
             error = "agent error: %s: %s" % (type(exc).__name__, exc)
-        if self.state["running"]["phase"] == "rebooting" and error is None:
+        if self.state["running"]["phase"] in ("rebooting", "updating") and error is None:
+            # The outcome is only known to a later run.
             return
         self.finish("failed" if error else "succeeded", error, result)
         if self.flush(credential):
@@ -2416,15 +2496,18 @@ class Agent:
         reason = grant_denial(self.grant, action, self.wall(), scope)
         return "no valid operator grant: " + reason if reason else None
 
-    def execute(self, task_type, parameters, result, deadline, document=None):
+    def execute(self, task_type, parameters, result, deadline, grant=None, release=None):
         """Run one task, filling in result. Return an error message or None."""
         allowed = self.config["allow_actions"]
         if task_type == "refresh_inventory":
             self.fresh_inventory = self.host.inventory()
             result["pending_updates"] = len(self.fresh_inventory["updates"])
             return None
+        if task_type == "update_agent":
+            # The signature on the release is the operator's approval: no grant is needed.
+            return self.update_agent(release, result)
         if self.config.get("operator_keys"):
-            self.grant = self.accept_grant(document)
+            self.grant = self.accept_grant(grant)
         if task_type != "reboot" and task_type not in allowed:
             return task_type + " is not allowed by local config"
         running = self.state["running"]
@@ -2492,6 +2575,85 @@ class Agent:
             return None
         return error
 
+    # -- self-update
+
+    def update_agent(self, document, result):
+        """Replace this file with a newer signed release. Return an error message or None."""
+        if not self.self_update_allowed():
+            return "update_agent is not allowed by local config"
+        try:
+            release = open_release(document, self.config["operator_keys"])
+        except AgentError as exc:
+            return "no valid agent release: %s" % exc
+        version = release["version"]
+        if release_version(version) <= release_version(AGENT_VERSION):
+            return "release %s is not newer than %s" % (version, AGENT_VERSION)
+        result["from_version"] = AGENT_VERSION
+        result["to_version"] = version
+        if os.path.islink(self.program):
+            return "the agent file is a symbolic link; it is not replaced"
+        new = new_program_path(self.program)
+        try:
+            atomic_write(new, self.download(release), 0o644)
+            # What is tried and installed is what has just been read back.
+            with open(new, "rb") as handle:
+                check_content(handle.read(), release)
+            self.try_out(new, version)
+            self.swap(new, version)
+        finally:
+            # Gone already after a successful swap.
+            self.discard_download()
+        return None
+
+    def download(self, release):
+        body = json.dumps({"version": release["version"]}).encode()
+        status, data = self.client.post("/v1/agent/release", body, self.credential())
+        if status != 200 or not isinstance(data, dict):
+            raise AgentError("cannot download the release (HTTP %d)" % status)
+        content = data.get("content")
+        try:
+            content = base64.b64decode(content, validate=True)
+        except (TypeError, ValueError):
+            raise AgentError("the downloaded release is not valid base64") from None
+        check_content(content, release)
+        return content
+
+    def try_out(self, new, version):
+        outcome = self.host.run([sys.executable, "-I", new, "trial"], TRIAL_TIMEOUT)
+        if outcome.returncode == 0 and not outcome.timed_out and outcome.stdout.strip() == version:
+            return
+        # Whatever the new file printed must not carry the credential to the tower.
+        output = outcome.output.replace(self.credential(), "***")
+        raise AgentError(
+            "the new version failed its trial (exit %s): %s"
+            % (outcome.returncode, tail(output, 500))
+        )
+
+    def swap(self, new, version):
+        with open(self.program, "rb") as handle:
+            atomic_write(self.program + ".previous", handle.read(), 0o644)
+        # Saved first: after the rename only the new file is left to report the outcome.
+        running = self.state["running"]
+        running["phase"] = "updating"
+        running["target_version"] = version
+        self.save()
+        try:
+            os.replace(new, self.program)
+        except OSError:
+            running["phase"] = "executing"
+            raise
+        # The swap has happened: a failing flush must not be reported as a failed update.
+        with contextlib.suppress(OSError):
+            dir_fd = os.open(os.path.dirname(self.program), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+
+    def discard_download(self):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(new_program_path(self.program))
+
     def restart_stale(self, result):
         """try-restart stale units one by one; return those left broken."""
         units = [unit for unit in self.host.scan_stale()[0] if not self.host.is_protected(unit)]
@@ -2529,6 +2691,36 @@ class Agent:
             running["result"] = result
             return "reboot command failed: " + tail(outcome.output, 500)
         return None
+
+
+# ---------------------------------------------------------------- self-update
+
+
+def new_program_path(program):
+    return os.path.join(os.path.dirname(program), ".watchtower_agent.new")
+
+
+def trial(paths):
+    """Check that this file works here. Writes nothing and runs no task."""
+    config = load_config(paths)
+    credential = read_text(paths.credential).strip()
+    if not credential:
+        raise AgentError("not enrolled")
+    try:
+        # Not load_state(): that one moves a corrupt file aside.
+        with open(paths.state, encoding="utf-8") as handle:
+            parse_state(handle.read())
+    except FileNotFoundError:
+        pass
+    except (ValueError, RecursionError):
+        raise AgentError("cannot read the state file") from None
+    client = HttpClient(config["server_url"], config["ca_file"])
+    host = Host(paths, run_command, config["never_restart"])
+    facts = Agent(paths, config, client, host).facts()
+    status, data = client.post("/v1/agent/checkin", checkin_body(facts), credential)
+    if status != 200 or not isinstance(data, dict):
+        raise AgentError("checkin failed (HTTP %d)" % status)
+    print(AGENT_VERSION)
 
 
 # ---------------------------------------------------------------- daemon (OpenRC)
@@ -2585,12 +2777,16 @@ def build_parser():
     commands.add_parser("run", help="one checkin/task cycle")
     commands.add_parser("daemon", help="run periodically, for hosts without systemd timers")
     commands.add_parser("inventory", help="print the inventory as JSON without sending it")
+    commands.add_parser("trial", help="check that this file works here; used by self-updates")
     config = commands.add_parser("configure", help="write the config file")
     config.add_argument("--server-url")
     config.add_argument("--ca-file")
     config.add_argument("--allow-reboot", action="store_true")
     config.add_argument("--operator-key", metavar="FILE", help="require grants signed by this key")
     config.add_argument("--grant-group", metavar="NAME", help="the group grants must name")
+    config.add_argument(
+        "--allow-self-update", action="store_true", help="install releases signed by the key"
+    )
     return parser
 
 
@@ -2618,7 +2814,11 @@ def dispatch(args, paths):
             args.allow_reboot,
             args.operator_key,
             args.grant_group,
+            args.allow_self_update,
         )
+        return
+    if args.command == "trial":
+        trial(paths)
         return
     config = load_config(paths)
     client = HttpClient(config["server_url"], config["ca_file"])

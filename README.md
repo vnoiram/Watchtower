@@ -244,7 +244,7 @@ curl -sS -X POST https://tower.example.com/v1/operator-grants \
 
 The tower checks only the structure, **not the signature**: an accepted upload can still be refused by every host, so look at the task results. The newest grant of a host's group is sent with each task. The tower notifies once when that grant expires within 14 days and a host of the group requires it; renew by signing and uploading a new one.
 
-Before each update, service restart and reboot the agent checks that the grant is still valid and that a rule is open now. A task that is not permitted fails with `no valid operator grant: ...` and counts towards the policy's failure limit, so keep policy windows (and `run-now`) inside the signed ones. When a window closes during a long upgrade, the upgrade finishes but the restart or reboot is skipped and noted in the task result. Refreshing the inventory needs no grant.
+Before each update, service restart and reboot the agent checks that the grant is still valid and that a rule is open now. A task that is not permitted fails with `no valid operator grant: ...` and counts towards the policy's failure limit, so keep policy windows (and `run-now`) inside the signed ones. When a window closes during a long upgrade, the upgrade finishes but the restart or reboot is skipped and noted in the task result. Refreshing the inventory needs no grant, and neither does installing a signed agent release (below).
 
 **Rotation**: list the old and the new modulus in one key file (`{"operator_keys": ["...", "..."]}`, at most 5), pin it on every host, sign and upload with the new key, then pin a file with the new key alone. A lost or stolen key can only be removed on the hosts.
 
@@ -259,9 +259,49 @@ What this protects against: a compromised tower or stolen admin token can no lon
 
 Accepted limits: a host remembers the newest grant it has seen in its state file, so after that file is lost or the agent is uninstalled, an older grant that has not expired is accepted again. The host's clock is trusted (a grant dated more than a day ahead is refused).
 
+### Agent self-updates (Linux)
+
+A Linux host can replace its agent with a newer one that you signed. It is off unless the host opted in, and the tower can neither create nor alter a release.
+
+**Opting in** needs the pinned operator key of the section above, so the host also requires grants for patching, restarts and reboots. Upgrade the tower first (`alembic upgrade head`, then restart `api` and `fleet`). The agent must be 0.3.0 or newer, so the first installation of it is done with `install.sh`:
+
+```bash
+sudo agent/install.sh --operator-key operator-key.json --grant-group web --allow-self-update
+```
+
+To revoke it, remove `update_agent` from `allow_actions` in the agent's `config.json`.
+
+**Releasing**: on the offline machine, sign the agent file and upload the result with an admin token. The version is the `AGENT_VERSION` line of that file (`x.y.z`), so raise it for every release.
+
+```bash
+python3 scripts/operator_sign.py release --private operator.pem \
+  --agent agent/watchtower_agent.py --out release.json
+python3 scripts/operator_sign.py show --public operator-key.json release.json
+curl -sS -X POST https://tower.example.com/v1/agent-releases \
+  -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
+  --data-binary @release.json
+```
+
+`GET /v1/agent-releases` lists the uploaded releases. The tower serves the highest version. A file may be up to 512 KiB, and an uploaded version cannot be changed or withdrawn: publish a higher one instead. The tower checks the size and hash, **not the signature**.
+
+**Rolling out**: set `"update_agent": true` on a patch policy (`PATCH /v1/patch-policies/{id}`). In its regular and `run-now` windows, never in urgent ones, opted-in hosts running an older version are updated before they are patched, with the same rings, soak time, concurrency and failure limit. A single host can be updated with `POST /v1/hosts/{id}/tasks` and `{"task_type": "update_agent"}`. No grant is needed: your signature on the release is the approval. A compromised tower can therefore give opted-in hosts a newer release you signed at any time, but not an older, altered or unsigned one. Sign only files you have tested.
+
+The host verifies the signature, size and hash, and runs the new file once (`trial`: it reads the configuration and checks in, nothing else). Only then does it keep the current file as `/opt/watchtower-agent/watchtower_agent.py.previous` and swap in the new one. The next run of the new file reports the result.
+
+**On failure** before the swap, the old agent stays and the task fails with the reason. If the new file passes the trial but then does not run, no result arrives and the task fails after `FLEET_TASK_TIMEOUT_MINUTES`. Either way the failure counts towards the policy's limit. A resumed policy tries the same release again in its next window, so first publish a fixed, higher version or set `update_agent` to `false`. To restore the previous agent by hand:
+
+```bash
+sudo systemctl stop watchtower-agent.timer    # OpenRC: sudo rc-service watchtower-agent stop
+cd /opt/watchtower-agent
+sudo cp watchtower_agent.py.previous watchtower_agent.py
+sudo systemctl start watchtower-agent.timer   # OpenRC: sudo rc-service watchtower-agent start
+```
+
+Only `watchtower_agent.py` is updated. The systemd units, the OpenRC script, `install.sh` and the Windows agent are not: upgrade those by running the installer. The OpenRC daemon starts the new file for every run but keeps its own loop until it is restarted.
+
 ### Limits
 
-Maintenance windows are UTC only. Updates are not rolled back. Tasks are not signed, so their integrity rests on TLS and the tower database; signed operator grants bound what a task can do. Later rings may receive newer package versions than the canary tested. The agent does not update itself.
+Maintenance windows are UTC only. Updates are not rolled back. Tasks are not signed, so their integrity rests on TLS and the tower database; signed operator grants bound what a task can do. Later rings may receive newer package versions than the canary tested. Agent self-updates are Linux only, cover only the agent file and do not roll back by themselves.
 
 ## Local Checks
 

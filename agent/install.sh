@@ -18,7 +18,7 @@ CACHE_DIR=/var/cache/watchtower-agent
 usage() {
     cat <<'USAGE'
 Usage: install.sh [--server-url URL] [--ca-file PATH] [--allow-reboot] [--reenroll]
-                  [--operator-key FILE --grant-group NAME]
+                  [--operator-key FILE --grant-group NAME] [--allow-self-update]
        install.sh --uninstall
 
 The enrollment token is read from standard input, only when the host is not yet enrolled.
@@ -26,6 +26,8 @@ The enrollment token is read from standard input, only when the host is not yet 
 to revoke the reboot permission, edit /etc/watchtower-agent/config.json.
 With --operator-key the host only changes anything when a grant signed by that key permits it
 for --grant-group; to stop requiring grants, remove operator_keys and grant_group from the config.
+--allow-self-update lets the tower install newer agents signed by that key; to revoke it, remove
+update_agent from allow_actions in the config.
 A unit listed in never_restart is not restarted, so when it runs outdated libraries the host
 reports that a reboot is required (and reboots if that is allowed).
 USAGE
@@ -41,6 +43,7 @@ ca_file=
 allow_reboot=0
 operator_key=
 grant_group=
+allow_self_update=0
 reenroll=0
 uninstall=0
 while [ $# -gt 0 ]; do
@@ -66,6 +69,7 @@ while [ $# -gt 0 ]; do
             grant_group=$2
             shift
             ;;
+        --allow-self-update) allow_self_update=1 ;;
         --reenroll) reenroll=1 ;;
         --uninstall) uninstall=1 ;;
         -h | --help)
@@ -126,6 +130,8 @@ if [ "$uninstall" -eq 1 ]; then
     remove_file "$INIT_SCRIPT"
     remove_file "$RC_LOG"
     remove_file "$AGENT"
+    remove_file "$AGENT.previous"
+    remove_file "$PREFIX/.watchtower_agent.new"
     remove_file "$CONFIG"
     remove_file "$CA_COPY"
     remove_file "$STATE_DIR/credential"
@@ -227,6 +233,9 @@ if [ -n "$operator_key" ]; then
 fi
 if [ -n "$grant_group" ]; then
     set -- "$@" --grant-group "$grant_group"
+fi
+if [ "$allow_self_update" -eq 1 ]; then
+    set -- "$@" --allow-self-update
 fi
 if [ $# -gt 0 ] || [ ! -f "$CONFIG" ]; then
     "$python" -I -B "$AGENT" configure "$@"

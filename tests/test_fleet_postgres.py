@@ -4,6 +4,7 @@ Everything happens in a throwaway schema that is dropped afterwards.
 """
 
 import base64
+import hashlib
 import json
 import os
 import threading
@@ -410,3 +411,43 @@ def test_concurrent_grant_uploads_and_one_expiry_alert(sessions, caplog):
     with sessions() as db:
         kinds = [n.metadata_json["notification_kind"] for n in db.scalars(select(Notification))]
     assert kinds == ["fleet_grant_expiry"]
+
+
+def test_concurrent_release_uploads_and_one_update_task(sessions, caplog):
+    content = b"\x00\xff" * 1000
+    release = {"type": "watchtower-agent-release", "version": "0.10.0", "issued_at": 0}
+    release.update(size=len(content), sha256=hashlib.sha256(content).hexdigest())
+    document = {
+        "payload": base64.b64encode(json.dumps(release).encode()).decode(),
+        "signature": "AAAA",
+        "content": base64.b64encode(content).decode(),
+    }
+    facts = {"facts": {"agent_version": "0.9.0", "self_update": True}}
+    with TestClient(app) as client:
+        _, agent = enrolled(client)
+
+        def upload(_):
+            return client.post("/v1/agent-releases", json=document, headers=ADMIN).status_code
+
+        assert sorted(concurrently(upload)) == [201] + [409] * (THREADS - 1)
+        client.post("/v1/agent/checkin", json={**facts, "inventory": {}}, headers=agent)
+        policy = {"name": "web", "host_group": "web", "enabled": True, "update_agent": True}
+        assert client.post("/v1/patch-policies", json=policy, headers=ADMIN).status_code == 201
+        window = {"duration_minutes": 60}
+        [row] = client.get("/v1/patch-policies", headers=ADMIN).json()["items"]
+        url = f"/v1/patch-policies/{row['id']}/run-now"
+        assert client.post(url, json=window, headers=ADMIN).status_code == 200
+
+        def tick(_):
+            with sessions() as db:
+                fleet.run_tick(db, now_utc(), SETTINGS)
+
+        concurrently(tick)
+        tick(0)
+        assert "fleet planning failed" not in caplog.text
+        given = client.post("/v1/agent/checkin", json=facts, headers=agent).json()["task"]
+        assert given["task_type"] == "update_agent" and given["release"]["signature"] == "AAAA"
+        answer = client.post("/v1/agent/release", json={"version": "0.10.0"}, headers=agent)
+        assert base64.b64decode(answer.json()["content"]) == content
+    with sessions() as db:
+        assert db.scalar(select(func.count()).select_from(HostTask)) == 1

@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import math
 import re
@@ -19,7 +20,7 @@ from pydantic import (
     model_validator,
 )
 
-from api.app.services.fleet import aware
+from api.app.services.fleet import aware, parse_version
 
 MAX_RESULT_BYTES = 256 * 1024
 MAX_ERROR_CHARS = 8192
@@ -79,6 +80,7 @@ class Facts(AgentModel):
     hostname: str | None = Field(default=None, max_length=255)
     # The group the host demands signed grants for; unset when it requires none.
     grant_group: str | None = Field(default=None, max_length=100)
+    self_update: bool = False
 
 
 class PackageUpdate(AgentModel):
@@ -144,6 +146,15 @@ class AgentTask(BaseModel):
     reboot_within_seconds: int
     # Passed through as uploaded: hosts verify it, the tower cannot.
     grant: dict[str, str] | None = None
+    release: dict[str, str] | None = None
+
+
+class AgentReleaseRequest(AgentModel):
+    version: str = Field(max_length=20)
+
+
+class AgentReleaseContent(BaseModel):
+    content: str
 
 
 class CheckinResponse(BaseModel):
@@ -192,12 +203,15 @@ class ApplyPatchesParameters(StrictModel):
     reboot: Literal["never", "if_required"] = "never"
 
 
-TaskType = Literal["refresh_inventory", "apply_patches", "restart_services", "reboot"]
+TaskType = Literal[
+    "refresh_inventory", "apply_patches", "restart_services", "reboot", "update_agent"
+]
 TASK_PARAMETERS: dict[str, type[StrictModel]] = {
     "refresh_inventory": NoParameters,
     "apply_patches": ApplyPatchesParameters,
     "restart_services": NoParameters,
     "reboot": NoParameters,
+    "update_agent": NoParameters,
 }
 
 
@@ -250,6 +264,7 @@ class HostOut(BaseModel):
     arch: str | None
     agent_version: str | None
     grant_group: str | None
+    self_update: bool
     last_seen_at: UtcDatetime | None
     inventory_at: UtcDatetime | None
     pending_updates: int
@@ -349,6 +364,7 @@ class PatchPolicyCreate(StrictModel):
     max_failures: Limit = 1
     soak_minutes: Soak = 30
     kev_action: KevAction = "notify"
+    update_agent: StrictBool = False
 
     @model_validator(mode="after")
     def soak_fits_window(self) -> "PatchPolicyCreate":
@@ -371,6 +387,7 @@ class PatchPolicyUpdate(PatchModel):
     max_failures: Limit | None = None
     soak_minutes: Soak | None = None
     kev_action: KevAction | None = None
+    update_agent: StrictBool | None = None
 
 
 class RunNowRequest(StrictModel):
@@ -399,6 +416,7 @@ class PatchPolicyOut(BaseModel):
     halt_reason: str | None
     resumed_at: UtcDatetime | None
     kev_action: str
+    update_agent: bool
     urgent_started_at: UtcDatetime | None
     urgent_until: UtcDatetime | None
     created_at: UtcDatetime
@@ -487,3 +505,63 @@ class OperatorGrantCreated(BaseModel):
     grants: list[OperatorGrantOut]
     # A reminder that an accepted upload may still be refused by every host.
     signature_verified: bool = False
+
+
+MAX_RELEASE_BYTES = 512 * 1024
+
+
+class ReleasePayload(StrictModel):
+    type: Literal["watchtower-agent-release"]
+    version: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    size: Annotated[StrictInt, Field(ge=1, le=MAX_RELEASE_BYTES)]
+    issued_at: EpochSeconds
+
+    @field_validator("version")
+    @classmethod
+    def numeric_version(cls, value: str) -> str:
+        if parse_version(value) is None:
+            raise ValueError("version must be x.y.z")
+        return value
+
+
+class AgentReleaseCreate(StrictModel):
+    """A signed release and its file. Hosts check the signature, the tower cannot."""
+
+    payload: str = Field(max_length=(MAX_GRANT_PAYLOAD + 2) // 3 * 4)
+    signature: str = Field(min_length=1, max_length=1368, pattern=r"^[A-Za-z0-9+/]+={0,2}$")
+    content: str = Field(max_length=(MAX_RELEASE_BYTES + 2) // 3 * 4)
+    _release: ReleasePayload
+    _data: bytes
+
+    @model_validator(mode="after")
+    def decode(self) -> "AgentReleaseCreate":
+        # Decoded to str first: a validation error about bytes cannot be echoed back.
+        raw = base64.b64decode(self.payload, validate=True).decode("utf-8")
+        self._release = ReleasePayload.model_validate_json(raw)
+        self._data = base64.b64decode(self.content, validate=True)
+        if (
+            len(self._data) != self._release.size
+            or hashlib.sha256(self._data).hexdigest() != self._release.sha256
+        ):
+            raise ValueError("content does not match the signed size and sha256")
+        return self
+
+    @property
+    def release(self) -> ReleasePayload:
+        return self._release
+
+    @property
+    def data(self) -> bytes:
+        return self._data
+
+
+class AgentReleaseOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    version: str
+    sha256: str
+    size: int
+    created_by: str
+    created_at: UtcDatetime

@@ -5,6 +5,7 @@ from api.app.config import get_settings
 from api.app.errors import install_exception_handlers
 from api.app.routers import (
     agent,
+    agent_releases,
     ai_fix,
     application_detection,
     applications,
@@ -110,6 +111,7 @@ app.include_router(hosts.router, prefix=api_prefix)
 app.include_router(host_tasks.router, prefix=api_prefix)
 app.include_router(patch_policies.router, prefix=api_prefix)
 app.include_router(operator_grants.router, prefix=api_prefix)
+app.include_router(agent_releases.router, prefix=api_prefix)
 
 
 @app.get("/healthz")
