@@ -50,6 +50,12 @@ Apply database migrations before using the API:
 docker compose run --rm api alembic upgrade head
 ```
 
+Upgrading a `minio-data` volume created by the former root-run `minio/minio` image: stop the stack and hand the files to the non-root user of the current image first (adjust the volume name to your project):
+
+```bash
+docker run --rm -v watchtower_minio-data:/data alpine:3 chown -R 65532:65532 /data
+```
+
 Services:
 
 - API: http://localhost:8000

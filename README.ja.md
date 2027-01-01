@@ -48,6 +48,12 @@ API を使う前にデータベース migration を適用します。
 docker compose run --rm api alembic upgrade head
 ```
 
+以前の root 実行の `minio/minio` イメージで作成した `minio-data` ボリュームを引き継ぐ場合は、先にスタックを停止し、現在のイメージの非 root ユーザーへ所有者を変更してください (ボリューム名は環境に合わせて変更):
+
+```bash
+docker run --rm -v watchtower_minio-data:/data alpine:3 chown -R 65532:65532 /data
+```
+
 サービス:
 
 - API: http://localhost:8000
