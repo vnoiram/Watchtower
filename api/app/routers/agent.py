@@ -31,6 +31,7 @@ FACT_FIELDS = (
     "arch",
     "agent_version",
     "boot_id",
+    "grant_group",
 )
 
 
@@ -289,11 +290,15 @@ def _next_task(
         task.status = fleet.TASK_DISPATCHED
         task.dispatched_at = now
         audit(db, f"host:{host.id}", "agent", "host_task.dispatch", "host_task", str(task.id))
+    grant = None
+    if task.task_type != "refresh_inventory":
+        grant = fleet.latest_grant(db, host.host_group)
     return schemas_fleet.AgentTask(
         id=task.id,
         task_type=task.task_type,
         parameters=task.parameters,
         reboot_within_seconds=max(0, int((fleet.aware(task.expires_at) - now).total_seconds())),
+        grant={"payload": grant.payload, "signature": grant.signature} if grant else None,
     )
 
 

@@ -18,11 +18,14 @@ CACHE_DIR=/var/cache/watchtower-agent
 usage() {
     cat <<'USAGE'
 Usage: install.sh [--server-url URL] [--ca-file PATH] [--allow-reboot] [--reenroll]
+                  [--operator-key FILE --grant-group NAME]
        install.sh --uninstall
 
 The enrollment token is read from standard input, only when the host is not yet enrolled.
 --server-url is required for the first installation. Settings that are not given are kept;
 to revoke the reboot permission, edit /etc/watchtower-agent/config.json.
+With --operator-key the host only changes anything when a grant signed by that key permits it
+for --grant-group; to stop requiring grants, remove operator_keys and grant_group from the config.
 A unit listed in never_restart is not restarted, so when it runs outdated libraries the host
 reports that a reboot is required (and reboots if that is allowed).
 USAGE
@@ -36,6 +39,8 @@ die() {
 server_url=
 ca_file=
 allow_reboot=0
+operator_key=
+grant_group=
 reenroll=0
 uninstall=0
 while [ $# -gt 0 ]; do
@@ -51,6 +56,16 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --allow-reboot) allow_reboot=1 ;;
+        --operator-key)
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--operator-key needs a value"
+            operator_key=$2
+            shift
+            ;;
+        --grant-group)
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--grant-group needs a value"
+            grant_group=$2
+            shift
+            ;;
         --reenroll) reenroll=1 ;;
         --uninstall) uninstall=1 ;;
         -h | --help)
@@ -176,6 +191,9 @@ fi
 if [ -n "$ca_file" ] && [ ! -r "$ca_file" ]; then
     die "cannot read CA file: $ca_file"
 fi
+if [ -n "$operator_key" ] && [ ! -r "$operator_key" ]; then
+    die "cannot read operator key file: $operator_key"
+fi
 
 install -d -m 0755 "$PREFIX" "$CONFIG_DIR"
 install -d -m 0700 "$STATE_DIR"
@@ -203,6 +221,12 @@ if [ -n "$ca_file" ]; then
 fi
 if [ "$allow_reboot" -eq 1 ]; then
     set -- "$@" --allow-reboot
+fi
+if [ -n "$operator_key" ]; then
+    set -- "$@" --operator-key "$operator_key"
+fi
+if [ -n "$grant_group" ]; then
+    set -- "$@" --grant-group "$grant_group"
 fi
 if [ $# -gt 0 ] || [ ! -f "$CONFIG" ]; then
     "$python" -I -B "$AGENT" configure "$@"

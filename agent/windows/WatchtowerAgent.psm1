@@ -13,6 +13,15 @@ $script:DefaultActions = @('apply_patches', 'restart_services')
 $script:DefaultInventoryInterval = 21600
 $script:InventoryRetrySeconds = 1800
 
+$script:KnownActions = @('apply_patches', 'restart_services', 'reboot')
+$script:GrantType = 'watchtower-grant'
+$script:MaxGrantPayload = 16384
+$script:MaxGrantSeconds = 400 * 86400
+$script:GrantClockSkew = 86400
+$script:MaxOperatorKeys = 5
+# The modulus of a 3072 to 8192 bit RSA key (a whole number of bytes) as lowercase hex.
+$script:OperatorKeyPattern = '^[89a-f][0-9a-f]{766,2046}[13579bdf]\z'
+
 $script:MaxBody = 1048576
 $script:MaxResponse = 1048576
 $script:MaxUpdates = 5000
@@ -261,6 +270,8 @@ function Get-WtFreshState {
         pending_reboot_updates    = [object[]]@()
         rebooted_updates          = [object[]]@()
         lost                      = $false
+        # The newest operator grant seen; older ones are refused from then on.
+        grant_issued_at           = 0
         inventory_at              = $null
         inventory_tried_at        = $null
         inventory_due             = $false
@@ -314,6 +325,7 @@ function ConvertFrom-WtStateText {
     foreach ($key in @('inventory_at', 'inventory_tried_at')) {
         if ($null -ne $state[$key] -and -not (Test-WtNumber $state[$key])) { throw "invalid $key" }
     }
+    if (-not (Test-WtInteger $state['grant_issued_at'])) { throw 'invalid grant_issued_at' }
     return $state
 }
 
@@ -353,6 +365,178 @@ function Enter-WtLock {
     }
 }
 
+# ---------------------------------------------------------------- operator grants
+
+function Test-WtInteger {
+    [CmdletBinding()]
+    param([AllowNull()]$Value)
+    return (($Value -is [int] -or $Value -is [long]) -and $Value -ge 0 -and $Value -lt 9007199254740992)
+}
+
+function Test-WtOperatorKeyList {
+    [CmdletBinding()]
+    param([AllowNull()]$Value)
+    if (-not ($Value -is [array]) -or $Value.Count -gt $script:MaxOperatorKeys) { return $false }
+    foreach ($key in $Value) {
+        if (-not ($key -is [string]) -or $key.Length % 2 -ne 0 -or $key -cnotmatch $script:OperatorKeyPattern) { return $false }
+    }
+    return $true
+}
+
+function Test-WtGroupName {
+    [CmdletBinding()]
+    param([AllowNull()]$Value)
+    return ($Value -is [string] -and $Value.Length -gt 0 -and $Value.Length -le 100 -and
+        $Value -ceq $Value.Trim() -and $Value -cnotmatch '[\x00-\x1f\x7f]')
+}
+
+function Test-WtSignature {
+    # RSA PKCS#1 v1.5 with SHA-256, e = 65537.
+    [CmdletBinding()]
+    param([object[]]$Keys, [byte[]]$Payload, [byte[]]$Signature)
+    foreach ($key in $Keys) {
+        $modulus = New-Object byte[] ($key.Length / 2)
+        for ($i = 0; $i -lt $modulus.Length; $i++) { $modulus[$i] = [Convert]::ToByte($key.Substring(2 * $i, 2), 16) }
+        if ($Signature.Length -ne $modulus.Length) { continue }
+        $public = New-Object System.Security.Cryptography.RSAParameters
+        $public.Modulus = $modulus
+        $public.Exponent = [byte[]](1, 0, 1)
+        $rsa = [System.Security.Cryptography.RSA]::Create()
+        try {
+            $rsa.ImportParameters($public)
+            if ($rsa.VerifyData($Payload, $Signature, [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+                    [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)) { return $true }
+        } catch [System.Security.Cryptography.CryptographicException] {
+            # Some implementations throw for a value that is not below the modulus.
+            continue
+        } finally {
+            $rsa.Dispose()
+        }
+    }
+    return $false
+}
+
+function ConvertFrom-WtGrantBase64 {
+    [CmdletBinding()]
+    param([AllowNull()]$Value, [int]$Limit)
+    if (-not ($Value -is [string]) -or $Value.Length -gt [math]::Floor(($Limit + 2) / 3) * 4) { throw 'the grant is missing or too large' }
+    # FromBase64String alone would accept white space.
+    if ($Value -cnotmatch '^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\z') { throw 'the grant is not valid base64' }
+    $bytes = [Convert]::FromBase64String($Value)
+    if ($bytes.Length -gt $Limit) { throw 'the grant is too large' }
+    return , $bytes
+}
+
+function Assert-WtGrantField {
+    [CmdletBinding()]
+    param([AllowNull()]$Value, [string[]]$Names)
+    $keys = @()
+    if ($Value -is [System.Collections.IDictionary]) { $keys = @($Value.get_Keys()) }
+    # Case sensitive, although the dictionary is not.
+    if ($keys.Count -ne $Names.Count -or @($Names | Where-Object { $keys -cnotcontains $_ }).Count -gt 0) {
+        throw 'the grant has missing or unknown fields'
+    }
+}
+
+function Assert-WtGrantList {
+    [CmdletBinding()]
+    param([AllowNull()]$Value, [int]$Minimum, [int]$Maximum, [scriptblock]$Test)
+    if (-not ($Value -is [array]) -or $Value.Count -lt $Minimum -or $Value.Count -gt $Maximum) { throw 'the grant has an invalid list' }
+    foreach ($item in $Value) { if (-not (& $Test $item)) { throw 'the grant has an invalid list' } }
+}
+
+function Open-WtGrant {
+    # The payload of a signed grant, once its signature and structure have been checked.
+    [CmdletBinding()]
+    param([AllowNull()]$Document, [object[]]$Keys)
+    if ($null -eq $Document) { throw 'the tower sent none' }
+    Assert-WtGrantField -Value $Document -Names 'payload', 'signature'
+    $payload = ConvertFrom-WtGrantBase64 -Value $Document['payload'] -Limit $script:MaxGrantPayload
+    $signature = ConvertFrom-WtGrantBase64 -Value $Document['signature'] -Limit 1024
+    if (-not (Test-WtSignature -Keys $Keys -Payload $payload -Signature $signature)) { throw 'the signature does not match any operator key' }
+    $grant = $null
+    try {
+        $encoding = New-Object System.Text.UTF8Encoding($false, $true)
+        $grant = ConvertFrom-WtJson $encoding.GetString($payload)
+    } catch {
+        throw 'the grant is not valid JSON'
+    }
+    if ($null -eq $grant) { throw 'the grant is not valid JSON' }
+    if (-not ($grant -is [System.Collections.IDictionary]) -or -not ($grant['type'] -is [string]) -or $grant['type'] -cne $script:GrantType) {
+        throw 'the signed document is not a grant'
+    }
+    Assert-WtGrantField -Value $grant -Names 'type', 'groups', 'issued_at', 'expires_at', 'rules'
+    Assert-WtGrantList -Value $grant['groups'] -Minimum 1 -Maximum 50 -Test { param($item) Test-WtGroupName $item }
+    $issued = $grant['issued_at']
+    $expires = $grant['expires_at']
+    if (-not ((Test-WtInteger $issued) -and (Test-WtInteger $expires)) -or $expires -le $issued -or $expires - $issued -gt $script:MaxGrantSeconds) {
+        throw 'the grant has an invalid validity period'
+    }
+    $rules = $grant['rules']
+    if (-not ($rules -is [array]) -or $rules.Count -gt 20) { throw 'the grant has an invalid list' }
+    foreach ($rule in $rules) {
+        Assert-WtGrantField -Value $rule -Names 'actions', 'scope', 'windows'
+        Assert-WtGrantList -Value $rule['actions'] -Minimum 1 -Maximum 3 -Test { param($item) $item -is [string] -and $script:KnownActions -ccontains $item }
+        if (-not ($rule['scope'] -is [string]) -or @('security', 'all') -cnotcontains $rule['scope']) { throw 'the grant has an invalid scope' }
+        $windows = $rule['windows']
+        if ($null -eq $windows) { continue }
+        if (-not ($windows -is [array]) -or $windows.Count -lt 1 -or $windows.Count -gt 20) { throw 'the grant has an invalid list' }
+        foreach ($window in $windows) {
+            Assert-WtGrantField -Value $window -Names 'days', 'start_minute', 'duration_minutes'
+            Assert-WtGrantList -Value $window['days'] -Minimum 1 -Maximum 7 -Test { param($item) (Test-WtInteger $item) -and $item -le 6 }
+            $start = $window['start_minute']
+            $duration = $window['duration_minutes']
+            if (-not (Test-WtInteger $start) -or $start -gt 1439) { throw 'the grant has an invalid start_minute' }
+            if (-not (Test-WtInteger $duration) -or $duration -lt 1 -or $duration -gt 1440) { throw 'the grant has an invalid duration_minutes' }
+        }
+    }
+    return $grant
+}
+
+function Test-WtGrantWindow {
+    # Half-open, UTC. The weekday (0 is Monday) is that of the day on which it starts.
+    [CmdletBinding()]
+    param([System.Collections.IDictionary]$Window, [long]$Now)
+    $today = [long][math]::Floor($Now / 86400)
+    foreach ($day in @($today, ($today - 1))) {
+        $start = $day * 86400 + [long]$Window['start_minute'] * 60
+        $end = $start + [long]$Window['duration_minutes'] * 60
+        # 1970-01-01 was a Thursday.
+        $weekday = ($day + 3) % 7
+        if (@($Window['days'] | Where-Object { $_ -eq $weekday }).Count -gt 0 -and $start -le $Now -and $Now -lt $end) { return $true }
+    }
+    return $false
+}
+
+function Get-WtGrantDenial {
+    # Why the grant does not permit the action right now, or $null.
+    [CmdletBinding()]
+    param([System.Collections.IDictionary]$Grant, [string]$Action, [long]$Now, [AllowNull()][string]$Scope)
+    if ($Now -ge $Grant['expires_at']) { return 'the grant has expired' }
+    $open = @($Grant['rules'] | Where-Object {
+            $rule = $_
+            $rule['actions'] -ccontains $Action -and ($null -eq $rule['windows'] -or
+                @($rule['windows'] | Where-Object { Test-WtGrantWindow -Window $_ -Now $Now }).Count -gt 0)
+        })
+    if ($open.Count -eq 0) { return "no open rule permits $Action" }
+    if ($Scope -ceq 'all' -and @($open | Where-Object { $_['scope'] -ceq 'all' }).Count -eq 0) {
+        return "no open rule permits $Action with scope all"
+    }
+    return $null
+}
+
+function Read-WtOperatorKey {
+    [CmdletBinding()]
+    param([string]$Path)
+    # Get-Content resolves a relative path against the PowerShell location.
+    $data = ConvertFrom-WtJson ([string](Get-Content -LiteralPath $Path -Raw))
+    if (-not ($data -is [System.Collections.IDictionary]) -or @($data.get_Keys()).Count -ne 1 -or
+        -not (Test-WtOperatorKeyList $data['operator_keys']) -or $data['operator_keys'].Count -eq 0) {
+        throw 'the operator key file must be {"operator_keys": ["..."]}'
+    }
+    return , $data['operator_keys']
+}
+
 # ---------------------------------------------------------------- configuration
 
 function Test-WtServerUrl {
@@ -378,13 +562,22 @@ function Read-WtConfig {
     if (-not [System.IO.File]::Exists($Paths['Config'])) { throw 'cannot read config: the file does not exist' }
     $data = ConvertFrom-WtJson (Read-WtText $Paths['Config'])
     if (-not ($data -is [System.Collections.IDictionary])) { throw 'config must be a JSON object' }
+    return (ConvertTo-WtConfig -Data $data)
+}
+
+function ConvertTo-WtConfig {
+    # Validate the contents of a config file; throws.
+    [CmdletBinding()]
+    param([System.Collections.IDictionary]$Data)
     $config = @{
         server_url                 = $data['server_url']
         allow_actions              = [object[]]$script:DefaultActions
         reboot_with_active_user    = $false
         inventory_interval_seconds = $script:DefaultInventoryInterval
+        operator_keys              = [object[]]@()
+        grant_group                = $data['grant_group']
     }
-    foreach ($key in @('allow_actions', 'reboot_with_active_user', 'inventory_interval_seconds')) {
+    foreach ($key in @('allow_actions', 'reboot_with_active_user', 'inventory_interval_seconds', 'operator_keys')) {
         if ($data.Contains($key)) { $config[$key] = $data[$key] }
     }
     if ($data.Contains('ca_file') -and $null -ne $data['ca_file']) {
@@ -397,6 +590,15 @@ function Read-WtConfig {
     if (-not ($interval -is [int] -or $interval -is [long]) -or $interval -lt 300) {
         throw 'inventory_interval_seconds must be an integer >= 300'
     }
+    if (-not (Test-WtOperatorKeyList $config['operator_keys'])) {
+        throw "operator_keys must be a list of at most $($script:MaxOperatorKeys) RSA moduli (3072 to 8192 bits, lowercase hex)"
+    }
+    # Half of the pair is a mistake, and ignoring it could leave the host unprotected.
+    if ($config['operator_keys'].Count -gt 0) {
+        if (-not (Test-WtGroupName $config['grant_group'])) { throw 'grant_group (1 to 100 characters) is required with operator_keys' }
+    } elseif ($null -ne $config['grant_group']) {
+        throw 'grant_group needs operator_keys'
+    }
     return $config
 }
 
@@ -407,7 +609,9 @@ function Set-WtConfig {
         [hashtable]$Paths,
         [AllowNull()][string]$ServerUrl,
         [AllowNull()]$AllowReboot = $null,
-        [AllowNull()]$RebootWithActiveUser = $null
+        [AllowNull()]$RebootWithActiveUser = $null,
+        [AllowNull()][string]$OperatorKeyFile,
+        [AllowNull()][string]$GrantGroup
     )
     $data = [ordered]@{}
     if ([System.IO.File]::Exists($Paths['Config'])) {
@@ -415,6 +619,8 @@ function Set-WtConfig {
         if (-not ($data -is [System.Collections.IDictionary])) { throw 'existing config is not a JSON object; fix or remove it' }
     }
     if ($ServerUrl) { $data['server_url'] = $ServerUrl }
+    if ($OperatorKeyFile) { $data['operator_keys'] = Read-WtOperatorKey -Path $OperatorKeyFile }
+    if ($GrantGroup) { $data['grant_group'] = $GrantGroup }
     if (-not $data.Contains('allow_actions')) { $data['allow_actions'] = [object[]]$script:DefaultActions }
     if (-not $data.Contains('reboot_with_active_user')) { $data['reboot_with_active_user'] = $false }
     if (-not $data.Contains('inventory_interval_seconds')) { $data['inventory_interval_seconds'] = $script:DefaultInventoryInterval }
@@ -425,10 +631,9 @@ function Set-WtConfig {
     }
     if ($null -ne $RebootWithActiveUser) { $data['reboot_with_active_user'] = [bool]$RebootWithActiveUser }
     if (-not $data.Contains('server_url')) { throw '-ServerUrl is required for the first installation' }
-    Test-WtServerUrl $data['server_url']
+    $null = ConvertTo-WtConfig -Data $data
     $text = ConvertTo-Json -InputObject (ConvertTo-WtPlain $data) -Depth 10
     Write-WtFileAtomic -Path $Paths['Config'] -Text ($text + "`n")
-    $null = Read-WtConfig -Paths $Paths
 }
 
 # ---------------------------------------------------------------- HTTP
@@ -1106,7 +1311,48 @@ function ConvertTo-WtTaskParameter {
 function New-WtAgent {
     [CmdletBinding()]
     param([hashtable]$Paths, [hashtable]$Config)
-    return @{ Paths = $Paths; Config = $Config; State = (Get-WtFreshState); FreshInventory = $null }
+    return @{ Paths = $Paths; Config = $Config; State = (Get-WtFreshState); FreshInventory = $null; Grant = $null }
+}
+
+function Get-WtAgentFact {
+    # Get-WtFact plus what comes from the config.
+    [CmdletBinding()]
+    param([hashtable]$Agent)
+    $fact = Get-WtFact
+    if (@($Agent['Config']['operator_keys']).Count -gt 0) { $fact['Facts']['grant_group'] = $Agent['Config']['grant_group'] }
+    return $fact
+}
+
+function Approve-WtGrant {
+    # Check everything about a grant but what it permits; throws.
+    [CmdletBinding()]
+    param([hashtable]$Agent, [AllowNull()]$Document)
+    $state = $Agent['State']
+    try {
+        $grant = Open-WtGrant -Document $Document -Keys $Agent['Config']['operator_keys']
+        $group = $Agent['Config']['grant_group']
+        if ($grant['groups'] -cnotcontains $group) { throw "it is not for group $group" }
+        if ($grant['issued_at'] -gt (Get-WtUnixTime) + $script:GrantClockSkew) { throw 'it is dated in the future' }
+        if ($grant['issued_at'] -lt $state['grant_issued_at']) { throw 'a newer grant has already been seen' }
+    } catch {
+        throw "no valid operator grant: $(Get-WtErrorText $_)"
+    }
+    # Remembered even when expired: a newer revocation must still retire older grants.
+    if ($grant['issued_at'] -gt $state['grant_issued_at']) {
+        $state['grant_issued_at'] = $grant['issued_at']
+        Save-WtAgentState $Agent
+    }
+    return $grant
+}
+
+function Get-WtDenial {
+    # Why the operator does not permit the action now; $null also when no key is pinned.
+    [CmdletBinding()]
+    param([hashtable]$Agent, [string]$Action, [AllowNull()][string]$Scope)
+    if (@($Agent['Config']['operator_keys']).Count -eq 0) { return $null }
+    $reason = Get-WtGrantDenial -Grant $Agent['Grant'] -Action $Action -Now (Get-WtUnixTime) -Scope $Scope
+    if ($reason) { return "no valid operator grant: $reason" }
+    return $null
 }
 
 function Join-WtUpdateList {
@@ -1138,11 +1384,13 @@ function Invoke-WtEnroll {
     [CmdletBinding()]
     param([hashtable]$Agent, [AllowNull()][AllowEmptyString()][string]$Token)
     if (-not $Token) { throw 'no enrollment token given' }
+    # Enrolling again must not make older grants acceptable. Read before the token is spent.
+    $seen = (Read-WtState -Paths $Agent['Paths'])['grant_issued_at']
     $body = ConvertTo-WtUtf8 (ConvertTo-WtJson ([ordered]@{
                 token      = $Token
                 machine_id = Get-WtMachineId
                 hostname   = Get-WtHostname
-                facts      = (Get-WtFact)['Facts']
+                facts      = (Get-WtAgentFact $Agent)['Facts']
             }))
     $reply = Invoke-WtApi -Config $Agent['Config'] -Path '/v1/agent/enroll' -Body $body
     if ($reply['Status'] -ne 201) { throw "enrollment refused (HTTP $($reply['Status']))" }
@@ -1154,6 +1402,7 @@ function Invoke-WtEnroll {
     }
     Write-WtFileAtomic -Path $Agent['Paths']['Credential'] -Text ($credential + "`n")
     $Agent['State'] = Get-WtFreshState
+    $Agent['State']['grant_issued_at'] = $seen
     $Agent['State']['host_id'] = $data['host_id']
     Save-WtAgentState $Agent
 }
@@ -1334,7 +1583,7 @@ function Invoke-WtCheckin {
     param([hashtable]$Agent, [string]$HostKey)
     $inventory = $null
     if (Test-WtInventoryWanted $Agent) { $inventory = Get-WtCollectedInventory $Agent }
-    $fact = Get-WtFact
+    $fact = Get-WtAgentFact $Agent
     if ($null -ne $fact['Reasons']) { Remove-WtClearedReason -Agent $Agent -Current $fact['Reasons'] }
     $config = $Agent['Config']
     $reply = Invoke-WtApi -Config $config -Path '/v1/agent/checkin' -Body (Get-WtCheckinBody -Facts $fact['Facts'] -Inventory $inventory) -HostKey $HostKey
@@ -1402,7 +1651,7 @@ function Invoke-WtTask {
     $problem = $null
     try {
         $parameters = ConvertTo-WtTaskParameter -TaskType $taskType -Parameters $Task['parameters']
-        $problem = Invoke-WtExecute -Agent $Agent -TaskType $taskType -Parameters $parameters -Result $result -Deadline ($received + [double]$within)
+        $problem = Invoke-WtExecute -Agent $Agent -TaskType $taskType -Parameters $parameters -Result $result -Deadline ($received + [double]$within) -Document $Task['grant']
     } catch {
         $problem = Get-WtErrorText $_
     }
@@ -1428,13 +1677,14 @@ function Test-WtInstallerIdle {
 function Invoke-WtExecute {
     # Run one task, filling in Result. Returns an error message or $null.
     [CmdletBinding()]
-    param([hashtable]$Agent, [string]$TaskType, [hashtable]$Parameters, [System.Collections.IDictionary]$Result, [double]$Deadline)
+    param([hashtable]$Agent, [string]$TaskType, [hashtable]$Parameters, [System.Collections.IDictionary]$Result, [double]$Deadline, [AllowNull()]$Document = $null)
     $allowed = @($Agent['Config']['allow_actions'])
     if ($TaskType -ceq 'refresh_inventory') {
         $Agent['FreshInventory'] = Get-WtInventory
         $Result['pending_updates'] = @($Agent['FreshInventory']['updates']).Count
         return $null
     }
+    if (@($Agent['Config']['operator_keys']).Count -gt 0) { $Agent['Grant'] = Approve-WtGrant -Agent $Agent -Document $Document }
     if ($TaskType -cne 'reboot' -and $allowed -cnotcontains $TaskType) { return "$TaskType is not allowed by local config" }
     $running = $Agent['State']['running']
     $running['failed_before'] = [object[]]@(Get-WtFailedUnit)
@@ -1446,6 +1696,8 @@ function Invoke-WtExecute {
     if ($TaskType -ceq 'apply_patches') {
         # Updates an earlier run installed but could not reboot for.
         $waiting = @($Agent['State']['pending_reboot_updates']).Count -gt 0
+        $denied = Get-WtDenial -Agent $Agent -Action 'apply_patches' -Scope $Parameters['scope']
+        if ($denied) { return $denied }
         try {
             $patch = Invoke-WtPatch -Scope $Parameters['scope']
         } catch {
@@ -1475,6 +1727,14 @@ function Invoke-WtExecute {
             $restart = $true
         } else {
             $Result['restart_skipped'] = 'restart_services is not allowed by local config'
+        }
+    }
+    if ($restart) {
+        $denied = Get-WtDenial -Agent $Agent -Action 'restart_services'
+        if ($denied -and $TaskType -ceq 'restart_services') { return $denied }
+        if ($denied) {
+            $Result['restart_skipped'] = $denied
+            $restart = $false
         }
     }
     if ($restart) {
@@ -1523,8 +1783,11 @@ function Restart-WtHost {
         $skipped = 'reboot is not allowed by local config'
     } elseif ((Get-WtMonotonic) -ge $Deadline) {
         $skipped = 'the reboot window has closed'
-    } elseif (-not $Agent['Config']['reboot_with_active_user'] -and (Test-WtUserSessionActive)) {
-        $skipped = 'a user session is active'
+    } else {
+        $skipped = Get-WtDenial -Agent $Agent -Action 'reboot'
+        if (-not $skipped -and -not $Agent['Config']['reboot_with_active_user'] -and (Test-WtUserSessionActive)) {
+            $skipped = 'a user session is active'
+        }
     }
     if ($skipped) {
         $Result['reboot_skipped'] = $skipped
@@ -1753,6 +2016,8 @@ function Install-WtAgent {
         [AllowNull()][string]$ServerUrl,
         [AllowNull()]$AllowReboot = $null,
         [AllowNull()]$RebootWithActiveUser = $null,
+        [AllowNull()][string]$OperatorKeyFile,
+        [AllowNull()][string]$GrantGroup,
         [switch]$Reenroll,
         [scriptblock]$ReadToken
     )
@@ -1771,7 +2036,8 @@ function Install-WtAgent {
     }
     Assert-WtProgramDirectory -Path $Paths['ProgramDir']
 
-    Set-WtConfig -Paths $Paths -ServerUrl $ServerUrl -AllowReboot $AllowReboot -RebootWithActiveUser $RebootWithActiveUser
+    Set-WtConfig -Paths $Paths -ServerUrl $ServerUrl -AllowReboot $AllowReboot -RebootWithActiveUser $RebootWithActiveUser `
+        -OperatorKeyFile $OperatorKeyFile -GrantGroup $GrantGroup
     "config written: $($Paths['Config'])"
 
     foreach ($name in $script:AgentFiles) {

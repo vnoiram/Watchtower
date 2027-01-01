@@ -28,6 +28,7 @@ from api.app.routers import (
     maintenance,
     notifications,
     operations,
+    operator_grants,
     patch_policies,
     quality,
     remediation,
@@ -108,6 +109,7 @@ app.include_router(agent.router, prefix=api_prefix)
 app.include_router(hosts.router, prefix=api_prefix)
 app.include_router(host_tasks.router, prefix=api_prefix)
 app.include_router(patch_policies.router, prefix=api_prefix)
+app.include_router(operator_grants.router, prefix=api_prefix)
 
 
 @app.get("/healthz")

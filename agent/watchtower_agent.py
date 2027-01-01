@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import fcntl
 import fnmatch
 import getpass
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -33,6 +35,12 @@ KNOWN_ACTIONS = ("apply_patches", "restart_services", "reboot")
 DEFAULT_ACTIONS = ["apply_patches", "restart_services"]
 DEFAULT_INVENTORY_INTERVAL = 21600
 INVENTORY_RETRY_SECONDS = 1800
+
+GRANT_TYPE = "watchtower-grant"
+MAX_GRANT_PAYLOAD = 16384
+MAX_GRANT_SECONDS = 400 * 86400
+GRANT_CLOCK_SKEW = 86400
+MAX_OPERATOR_KEYS = 5
 
 PROTECTED_UNITS = (
     "dbus*",
@@ -139,6 +147,11 @@ CREDENTIAL_RE = re.compile(r"[A-Za-z0-9._~+/=-]{1,256}\Z")
 TASK_ID_RE = re.compile(r"[A-Za-z0-9-]{1,64}\Z")
 CVE_RE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,19}")
 USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s'\"]*@")
+# The modulus of a 3072 to 8192 bit RSA key (a whole number of bytes) as lowercase hex.
+OPERATOR_KEY_RE = re.compile(r"[89a-f][0-9a-f]{766,2046}[13579bdf]\Z")
+BASE64_RE = re.compile(r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\Z")
+# DER DigestInfo prefix of a SHA-256 hash (RFC 8017).
+SHA256_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
 
 
 class AgentError(Exception):
@@ -244,6 +257,8 @@ def fresh_state():
         "inventory_at": None,
         "inventory_tried_at": None,
         "inventory_due": False,
+        # The newest operator grant seen; older ones are refused from then on.
+        "grant_issued_at": 0,
     }
 
 
@@ -295,6 +310,8 @@ def parse_state(text):
     for key in ("inventory_at", "inventory_tried_at"):
         if state[key] is not None and not isinstance(state[key], (int, float)):
             raise ValueError("invalid " + key)
+    if not is_integer(state["grant_issued_at"]):
+        raise ValueError("invalid grant_issued_at")
     return state
 
 
@@ -318,6 +335,153 @@ def load_state(paths):
 
 def save_state(paths, state):
     atomic_write(paths.state, json.dumps(state))
+
+
+# ---------------------------------------------------------------- operator grants
+
+
+def is_integer(value):
+    return type(value) is int and 0 <= value < 2**53
+
+
+def parse_operator_keys(value):
+    if not (
+        isinstance(value, list)
+        and len(value) <= MAX_OPERATOR_KEYS
+        and all(
+            isinstance(key, str) and len(key) % 2 == 0 and OPERATOR_KEY_RE.match(key)
+            for key in value
+        )
+    ):
+        raise AgentError(
+            "operator_keys must be a list of at most %d RSA moduli (3072 to 8192 bits, "
+            "lowercase hex)" % MAX_OPERATOR_KEYS
+        )
+    return value
+
+
+def valid_group(value):
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 100
+        and value == value.strip()
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    )
+
+
+def verify_signature(keys, payload, signature):
+    """RSA PKCS#1 v1.5 with SHA-256. The whole expected block is compared, never parsed."""
+    info = SHA256_PREFIX + hashlib.sha256(payload).digest()
+    for key in keys:
+        modulus, size = int(key, 16), len(key) // 2
+        value = int.from_bytes(signature, "big")
+        if len(signature) != size or value >= modulus:
+            continue
+        expected = b"\x00\x01" + b"\xff" * (size - len(info) - 3) + b"\x00" + info
+        if pow(value, 65537, modulus).to_bytes(size, "big") == expected:
+            return True
+    return False
+
+
+def _decode_base64(value, limit):
+    if not (isinstance(value, str) and len(value) <= (limit + 2) // 3 * 4):
+        raise AgentError("the grant is missing or too large")
+    if not BASE64_RE.match(value):
+        raise AgentError("the grant is not valid base64")
+    data = base64.b64decode(value)
+    if len(data) > limit:
+        raise AgentError("the grant is too large")
+    return data
+
+
+def _require_keys(value, keys):
+    if not isinstance(value, dict) or set(value) != set(keys):
+        raise AgentError("the grant has missing or unknown fields")
+
+
+def _require_list(value, minimum, maximum, check):
+    if not (
+        isinstance(value, list)
+        and minimum <= len(value) <= maximum
+        and all(check(item) for item in value)
+    ):
+        raise AgentError("the grant has an invalid list")
+
+
+def _check_window(window):
+    _require_keys(window, ("days", "start_minute", "duration_minutes"))
+    _require_list(window["days"], 1, 7, lambda day: is_integer(day) and day <= 6)
+    start, duration = window["start_minute"], window["duration_minutes"]
+    if not (is_integer(start) and start <= 1439):
+        raise AgentError("the grant has an invalid start_minute")
+    if not (is_integer(duration) and 1 <= duration <= 1440):
+        raise AgentError("the grant has an invalid duration_minutes")
+    return True
+
+
+def _check_rule(rule):
+    _require_keys(rule, ("actions", "scope", "windows"))
+    _require_list(rule["actions"], 1, len(KNOWN_ACTIONS), lambda item: item in KNOWN_ACTIONS)
+    if rule["scope"] not in ("security", "all"):
+        raise AgentError("the grant has an invalid scope")
+    if rule["windows"] is not None:
+        _require_list(rule["windows"], 1, 20, _check_window)
+    return True
+
+
+def open_grant(document, keys):
+    """The payload of a signed grant, once its signature and structure have been checked."""
+    if document is None:
+        raise AgentError("the tower sent none")
+    _require_keys(document, ("payload", "signature"))
+    payload = _decode_base64(document["payload"], MAX_GRANT_PAYLOAD)
+    signature = _decode_base64(document["signature"], 1024)
+    if not verify_signature(keys, payload, signature):
+        raise AgentError("the signature does not match any operator key")
+    try:
+        grant = json.loads(payload.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise AgentError("the grant is not valid JSON") from None
+    if not isinstance(grant, dict) or grant.get("type") != GRANT_TYPE:
+        raise AgentError("the signed document is not a grant")
+    _require_keys(grant, ("type", "groups", "issued_at", "expires_at", "rules"))
+    _require_list(grant["groups"], 1, 50, valid_group)
+    issued, expires = grant["issued_at"], grant["expires_at"]
+    if not (
+        is_integer(issued) and is_integer(expires) and 0 < expires - issued <= MAX_GRANT_SECONDS
+    ):
+        raise AgentError("the grant has an invalid validity period")
+    _require_list(grant["rules"], 0, 20, _check_rule)
+    return grant
+
+
+def window_open(window, now):
+    """Half-open, UTC. The weekday (0 is Monday) is that of the day on which it starts."""
+    today = int(now // 86400)
+    for day in (today, today - 1):
+        start = day * 86400 + window["start_minute"] * 60
+        end = start + window["duration_minutes"] * 60
+        # 1970-01-01 was a Thursday.
+        if (day + 3) % 7 in window["days"] and start <= now < end:
+            return True
+    return False
+
+
+def grant_denial(grant, action, now, scope=None):
+    """Why the grant does not permit the action right now, or None."""
+    if now >= grant["expires_at"]:
+        return "the grant has expired"
+    rules = [
+        rule
+        for rule in grant["rules"]
+        if action in rule["actions"]
+        and (rule["windows"] is None or any(window_open(w, now) for w in rule["windows"]))
+    ]
+    if not rules:
+        return "no open rule permits " + action
+    if scope == "all" and not any(rule["scope"] == "all" for rule in rules):
+        return "no open rule permits " + action + " with scope all"
+    return None
 
 
 # ---------------------------------------------------------------- config
@@ -357,6 +521,10 @@ def load_config(paths):
         raise AgentError("cannot read config: %s" % type(exc).__name__) from None
     if not isinstance(data, dict):
         raise AgentError("config must be a JSON object")
+    return parse_config(data)
+
+
+def parse_config(data):
     config = {
         "server_url": data.get("server_url"),
         "ca_file": data.get("ca_file"),
@@ -365,7 +533,15 @@ def load_config(paths):
         "inventory_interval_seconds": data.get(
             "inventory_interval_seconds", DEFAULT_INVENTORY_INTERVAL
         ),
+        "operator_keys": parse_operator_keys(data.get("operator_keys", [])),
+        "grant_group": data.get("grant_group"),
     }
+    # Half of the pair is a mistake, and ignoring it could leave the host unprotected.
+    if config["operator_keys"]:
+        if not valid_group(config["grant_group"]):
+            raise AgentError("grant_group (1 to 100 characters) is required with operator_keys")
+    elif config["grant_group"] is not None:
+        raise AgentError("grant_group needs operator_keys")
     validate_server_url(config["server_url"])
     for key in ("allow_actions", "never_restart"):
         value = config[key]
@@ -379,7 +555,20 @@ def load_config(paths):
     return config
 
 
-def configure(paths, server_url=None, ca_file=None, allow_reboot=False):
+def read_operator_key(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise AgentError("cannot read the operator key: %s" % type(exc).__name__) from None
+    if not isinstance(data, dict) or set(data) != {"operator_keys"} or not data["operator_keys"]:
+        raise AgentError('the operator key file must be {"operator_keys": ["..."]}')
+    return parse_operator_keys(data["operator_keys"])
+
+
+def configure(
+    paths, server_url=None, ca_file=None, allow_reboot=False, operator_key=None, grant_group=None
+):
     """Create or update the config file, keeping every setting that was not given."""
     data = {}
     if os.path.exists(paths.config):
@@ -394,15 +583,18 @@ def configure(paths, server_url=None, ca_file=None, allow_reboot=False):
         data["server_url"] = server_url
     if ca_file is not None:
         data["ca_file"] = ca_file
+    if operator_key is not None:
+        data["operator_keys"] = read_operator_key(operator_key)
+    if grant_group is not None:
+        data["grant_group"] = grant_group
     data.setdefault("allow_actions", list(DEFAULT_ACTIONS))
     data.setdefault("never_restart", [])
     data.setdefault("inventory_interval_seconds", DEFAULT_INVENTORY_INTERVAL)
     if allow_reboot and "reboot" not in data["allow_actions"]:
         data["allow_actions"] = data["allow_actions"] + ["reboot"]
-    validate_server_url(data.get("server_url"))
+    parse_config(data)
     ensure_dir(os.path.dirname(paths.config))
     atomic_write(paths.config, json.dumps(data, indent=2) + "\n")
-    load_config(paths)
 
 
 # ---------------------------------------------------------------- HTTP
@@ -1925,6 +2117,13 @@ class Agent:
         self.sleep = sleep
         self.state = fresh_state()
         self.fresh_inventory = None
+        self.grant = None
+
+    def facts(self):
+        facts = self.host.facts()
+        if self.config.get("operator_keys"):
+            facts["grant_group"] = self.config["grant_group"]
+        return facts
 
     def save(self):
         save_state(self.paths, self.state)
@@ -1941,12 +2140,14 @@ class Agent:
         if not token:
             raise AgentError("no enrollment token given")
         ensure_dir(self.paths.state_dir)
+        # Enrolling again must not make older grants acceptable. Read before the token is spent.
+        seen = load_state(self.paths)["grant_issued_at"]
         body = json.dumps(
             {
                 "token": token,
                 "machine_id": self.host.machine_id(),
                 "hostname": self.host.hostname(),
-                "facts": self.host.facts(),
+                "facts": self.facts(),
             }
         ).encode()
         status, data = self.client.post("/v1/agent/enroll", body)
@@ -1957,6 +2158,7 @@ class Agent:
             raise AgentError("enrollment response has no usable credential")
         atomic_write(self.paths.credential, credential + "\n")
         self.state = fresh_state()
+        self.state["grant_issued_at"] = seen
         self.state["host_id"] = data.get("host_id")
         self.save()
 
@@ -2105,7 +2307,7 @@ class Agent:
         """Heartbeat (with inventory when wanted). Return the raw task, if any."""
         inventory = self.collect_inventory() if self.inventory_wanted() else None
         self.host.last_reasons = None
-        facts = self.host.facts()
+        facts = self.facts()
         if self.host.last_reasons is not None:
             self.forget_cleared_reasons(self.host.last_reasons)
         try:
@@ -2175,7 +2377,9 @@ class Agent:
         result = self.state["running"]["result"]
         try:
             parameters = parse_parameters(task_type, task.get("parameters"))
-            error = self.execute(task_type, parameters, result, received + within)
+            error = self.execute(
+                task_type, parameters, result, received + within, task.get("grant")
+            )
         except AgentError as exc:
             error = str(exc)
         except Exception as exc:  # any failure must end as a reported result
@@ -2187,13 +2391,40 @@ class Agent:
             # Refresh the tower's view; a task in this response is resent on the next tick.
             self.checkin(credential)
 
-    def execute(self, task_type, parameters, result, deadline):
+    def accept_grant(self, document):
+        """Check everything about a grant but what it permits; raise AgentError."""
+        try:
+            grant = open_grant(document, self.config["operator_keys"])
+            if self.config["grant_group"] not in grant["groups"]:
+                raise AgentError("it is not for group " + self.config["grant_group"])
+            if grant["issued_at"] > self.wall() + GRANT_CLOCK_SKEW:
+                raise AgentError("it is dated in the future")
+            if grant["issued_at"] < self.state["grant_issued_at"]:
+                raise AgentError("a newer grant has already been seen")
+        except AgentError as exc:
+            raise AgentError("no valid operator grant: %s" % exc) from None
+        # Remembered even when expired: a newer revocation must still retire older grants.
+        if grant["issued_at"] > self.state["grant_issued_at"]:
+            self.state["grant_issued_at"] = grant["issued_at"]
+            self.save()
+        return grant
+
+    def denial(self, action, scope=None):
+        """Why the operator does not permit the action now; None also when no key is pinned."""
+        if not self.config.get("operator_keys"):
+            return None
+        reason = grant_denial(self.grant, action, self.wall(), scope)
+        return "no valid operator grant: " + reason if reason else None
+
+    def execute(self, task_type, parameters, result, deadline, document=None):
         """Run one task, filling in result. Return an error message or None."""
         allowed = self.config["allow_actions"]
         if task_type == "refresh_inventory":
             self.fresh_inventory = self.host.inventory()
             result["pending_updates"] = len(self.fresh_inventory["updates"])
             return None
+        if self.config.get("operator_keys"):
+            self.grant = self.accept_grant(document)
         if task_type != "reboot" and task_type not in allowed:
             return task_type + " is not allowed by local config"
         running = self.state["running"]
@@ -2204,6 +2435,9 @@ class Agent:
         if task_type == "apply_patches":
             backend = self.host.backend()
             backend.interrupted = self.state["interrupted_upgrade"]
+            denied = self.denial("apply_patches", parameters["scope"])
+            if denied:
+                return denied
             try:
                 error, output, count = backend.upgrade(parameters["scope"])
             finally:
@@ -2223,6 +2457,13 @@ class Agent:
                 restart = True
             else:
                 result["restart_skipped"] = "restart_services is not allowed by local config"
+        if restart:
+            denied = self.denial("restart_services")
+            if denied and task_type == "restart_services":
+                return denied
+            if denied:
+                result["restart_skipped"] = denied
+                restart = False
         broken = self.restart_stale(result) if restart else []
         new = self.new_failures(running["failed_before"])
         result["new_failed_units"] = new
@@ -2271,6 +2512,8 @@ class Agent:
             skipped = "reboot is not allowed by local config"
         elif self.monotonic() >= deadline:
             skipped = "the reboot window has closed"
+        else:
+            skipped = self.denial("reboot")
         if skipped:
             result["reboot_skipped"] = skipped
             return skipped
@@ -2346,6 +2589,8 @@ def build_parser():
     config.add_argument("--server-url")
     config.add_argument("--ca-file")
     config.add_argument("--allow-reboot", action="store_true")
+    config.add_argument("--operator-key", metavar="FILE", help="require grants signed by this key")
+    config.add_argument("--grant-group", metavar="NAME", help="the group grants must name")
     return parser
 
 
@@ -2366,7 +2611,14 @@ def dispatch(args, paths):
         run_daemon()
         return
     if args.command == "configure":
-        configure(paths, args.server_url, args.ca_file, args.allow_reboot)
+        configure(
+            paths,
+            args.server_url,
+            args.ca_file,
+            args.allow_reboot,
+            args.operator_key,
+            args.grant_group,
+        )
         return
     config = load_config(paths)
     client = HttpClient(config["server_url"], config["ca_file"])

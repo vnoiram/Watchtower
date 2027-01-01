@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -19,6 +19,7 @@ from api.app.models import (
     JobType,
     KevEntry,
     Notification,
+    OperatorGrant,
     PatchPolicy,
     Severity,
 )
@@ -47,6 +48,7 @@ NOTIFICATION_KIND_PREFIX = "fleet_"
 EXPOSURE_BATCH = 50
 EXPOSURE_ALERT_CVES = 10
 KEV_APPLY = "apply"
+GRANT_EXPIRY_WARNING = timedelta(days=14)
 # An exposure that patching cannot clear must not open one window after another.
 URGENT_INTERVAL = timedelta(hours=24)
 
@@ -346,6 +348,59 @@ def alert_stale_inventories(db: Session, now: datetime, settings: Settings) -> N
         subject="Host inventory is stale",
         problem="has sent no inventory for more than 24 hours and is not being patched",
     )
+
+
+def latest_grant(db: Session, host_group: str) -> OperatorGrant | None:
+    """Even when expired: the host then says why it refuses the task."""
+    return db.scalar(
+        select(OperatorGrant)
+        .where(OperatorGrant.host_group == host_group)
+        .order_by(OperatorGrant.issued_at.desc())
+        .limit(1)
+    )
+
+
+def alert_expiring_grants(db: Session, now: datetime, settings: Settings) -> None:
+    newest = (
+        select(OperatorGrant.host_group, func.max(OperatorGrant.issued_at).label("issued_at"))
+        .group_by(OperatorGrant.host_group)
+        .subquery()
+    )
+    in_use = select(Host.grant_group).where(
+        Host.status == HOST_ACTIVE, Host.grant_group.is_not(None)
+    )
+    grants = db.scalars(
+        select(OperatorGrant)
+        .join(
+            newest,
+            and_(
+                newest.c.host_group == OperatorGrant.host_group,
+                newest.c.issued_at == OperatorGrant.issued_at,
+            ),
+        )
+        .where(
+            OperatorGrant.expiry_alerted_at.is_(None),
+            OperatorGrant.expires_at <= now + GRANT_EXPIRY_WARNING,
+            OperatorGrant.host_group.in_(in_use),
+        )
+        .with_for_update(skip_locked=True, of=OperatorGrant)
+        .execution_options(populate_existing=True)
+    ).all()
+    for grant in grants:
+        grant.expiry_alerted_at = now
+        expires = aware(grant.expires_at)
+        state = "has expired" if expires <= now else "expires soon"
+        notify(
+            db,
+            settings,
+            kind="fleet_grant_expiry",
+            severity=Severity.medium,
+            subject=f"Operator grant {state}: {grant.host_group}",
+            body=f"The operator grant for group {grant.host_group} {state} "
+            f"({expires:%Y-%m-%d %H:%M} UTC). Hosts that require one will refuse tasks; "
+            "sign and upload a new grant.",
+            metadata={"grant_id": str(grant.id)},
+        )
 
 
 def refresh_exposures(db: Session, now: datetime, settings: Settings) -> None:
@@ -760,6 +815,7 @@ def run_tick(db: Session, now: datetime, settings: Settings) -> None:
         expire_tasks,
         alert_offline_hosts,
         alert_stale_inventories,
+        alert_expiring_grants,
         refresh_exposures,
         alert_exposures,
     ):

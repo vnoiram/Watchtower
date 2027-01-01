@@ -3,6 +3,8 @@
 Everything happens in a throwaway schema that is dropped afterwards.
 """
 
+import base64
+import json
 import os
 import threading
 import uuid
@@ -378,3 +380,33 @@ def test_simultaneous_ticks_alert_and_open_urgent_once(sessions, attempt):
         assert sorted(kinds) == ["fleet_kev_exposure"] * 2 + ["fleet_policy_urgent"]
         assert db.scalar(select(func.count()).select_from(HostExposure)) == 2
         assert db.scalar(select(func.count()).select_from(HostTask)) == 2
+
+
+def test_concurrent_grant_uploads_and_one_expiry_alert(sessions, caplog):
+    settings = SETTINGS.model_copy(update={"slack_webhook_url": "https://hooks.example.com/x"})
+    now = int(now_utc().timestamp())
+    grants = {"type": "watchtower-grant", "groups": ["web", "db"], "rules": []}
+    grants.update(issued_at=now, expires_at=now + 86400)
+    document = {
+        "payload": base64.b64encode(json.dumps(grants).encode()).decode(),
+        "signature": "AAAA",
+    }
+    with TestClient(app) as client:
+        _, agent = enrolled(client)
+        client.post("/v1/agent/checkin", json={"facts": {"grant_group": "web"}}, headers=agent)
+
+        def upload(_):
+            return client.post("/v1/operator-grants", json=document, headers=ADMIN).status_code
+
+        assert sorted(concurrently(upload)) == [201] + [409] * (THREADS - 1)
+
+    def tick(_):
+        with sessions() as db:
+            fleet.run_tick(db, now_utc(), settings)
+
+    concurrently(tick)
+    tick(0)
+    assert "fleet step failed" not in caplog.text
+    with sessions() as db:
+        kinds = [n.metadata_json["notification_kind"] for n in db.scalars(select(Notification))]
+    assert kinds == ["fleet_grant_expiry"]

@@ -1,3 +1,4 @@
+import base64
 import json
 import math
 import re
@@ -76,6 +77,8 @@ class Facts(AgentModel):
     boot_id: str | None = Field(default=None, max_length=100)
     reboot_required: bool = False
     hostname: str | None = Field(default=None, max_length=255)
+    # The group the host demands signed grants for; unset when it requires none.
+    grant_group: str | None = Field(default=None, max_length=100)
 
 
 class PackageUpdate(AgentModel):
@@ -139,6 +142,8 @@ class AgentTask(BaseModel):
     task_type: str
     parameters: dict[str, Any]
     reboot_within_seconds: int
+    # Passed through as uploaded: hosts verify it, the tower cannot.
+    grant: dict[str, str] | None = None
 
 
 class CheckinResponse(BaseModel):
@@ -244,6 +249,7 @@ class HostOut(BaseModel):
     kernel: str | None
     arch: str | None
     agent_version: str | None
+    grant_group: str | None
     last_seen_at: UtcDatetime | None
     inventory_at: UtcDatetime | None
     pending_updates: int
@@ -397,3 +403,87 @@ class PatchPolicyOut(BaseModel):
     urgent_until: UtcDatetime | None
     created_at: UtcDatetime
     updated_at: UtcDatetime
+
+
+MAX_GRANT_PAYLOAD = 16 * 1024
+MAX_GRANT_SECONDS = 400 * 86400
+
+
+def _exact_group(value: str) -> str:
+    if value != value.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("group names have no surrounding spaces or control characters")
+    return value
+
+
+GrantGroup = Annotated[
+    str, StringConstraints(min_length=1, max_length=100), AfterValidator(_exact_group)
+]
+EpochSeconds = Annotated[StrictInt, Field(ge=0, lt=2**40)]
+
+
+class GrantWindow(StrictModel):
+    days: list[WindowDay] = Field(min_length=1, max_length=7)
+    start_minute: StartMinute
+    duration_minutes: Annotated[StrictInt, Field(ge=1, le=1440)]
+
+
+class GrantRule(StrictModel):
+    actions: list[Literal["apply_patches", "restart_services", "reboot"]] = Field(
+        min_length=1, max_length=3
+    )
+    scope: Scope
+    windows: list[GrantWindow] | None = Field(min_length=1, max_length=20)
+
+
+class GrantPayload(StrictModel):
+    type: Literal["watchtower-grant"]
+    groups: list[GrantGroup] = Field(min_length=1, max_length=50)
+    issued_at: EpochSeconds
+    expires_at: EpochSeconds
+    rules: list[GrantRule] = Field(max_length=20)
+
+    @model_validator(mode="after")
+    def bounded_validity(self) -> "GrantPayload":
+        if not 0 < self.expires_at - self.issued_at <= MAX_GRANT_SECONDS:
+            raise ValueError("expires_at must be after issued_at, by 400 days at most")
+        return self
+
+
+class OperatorGrantCreate(StrictModel):
+    """A signed document. Only its structure is checked here; hosts check the signature."""
+
+    payload: str = Field(max_length=(MAX_GRANT_PAYLOAD + 2) // 3 * 4)
+    signature: str = Field(min_length=1, max_length=1368, pattern=r"^[A-Za-z0-9+/]+={0,2}$")
+    _grant: GrantPayload
+
+    @model_validator(mode="after")
+    def decode_payload(self) -> "OperatorGrantCreate":
+        raw = base64.b64decode(self.payload, validate=True)
+        if len(raw) > MAX_GRANT_PAYLOAD:
+            raise ValueError("payload is larger than 16 KiB")
+        # Decoded first: a validation error echoes its input, and bytes may not be encodable.
+        self._grant = GrantPayload.model_validate_json(raw.decode("utf-8"))
+        return self
+
+    @property
+    def grant(self) -> GrantPayload:
+        return self._grant
+
+
+class OperatorGrantOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    host_group: str
+    issued_at: UtcDatetime
+    expires_at: UtcDatetime
+    payload: str
+    signature: str
+    created_by: str
+    created_at: UtcDatetime
+
+
+class OperatorGrantCreated(BaseModel):
+    grants: list[OperatorGrantOut]
+    # A reminder that an accepted upload may still be refused by every host.
+    signature_verified: bool = False
