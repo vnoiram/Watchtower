@@ -292,8 +292,12 @@ def test_planner_savepoint_survives_conflicting_task(db):
     db.add(HostTask(host_id=first.id, task_type="reboot", expires_at=START, created_by="x"))
     db.commit()
     window = fleet.Window(START, minutes(180))
-    assert fleet._create_policy_task(db, policy, first.id, window, START) is False
-    assert fleet._create_policy_task(db, policy, second.id, window, START) is True
+
+    def create(host):
+        return fleet._create_policy_task(db, policy, host.id, "apply_patches", {}, window, START)
+
+    assert create(first) is False
+    assert create(second) is True
     db.commit()
     assert len(tasks(db)) == 2
 

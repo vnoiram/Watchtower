@@ -3,7 +3,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:AgentVersion = '0.1.0'
+$script:AgentVersion = '0.2.0'
 $script:TaskName = 'WatchtowerAgent'
 $script:AgentFiles = @('WatchtowerAgent.ps1', 'WatchtowerAgent.psm1')
 $script:RegistryPath = 'SOFTWARE\WatchtowerAgent'

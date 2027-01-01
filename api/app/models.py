@@ -13,9 +13,11 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
+    false,
     text,
 )
 from sqlalchemy.dialects.postgresql import UUID
@@ -467,6 +469,8 @@ class Host(Base):
     agent_version: Mapped[str | None] = mapped_column(String(100))
     boot_id: Mapped[str | None] = mapped_column(String(100))
     grant_group: Mapped[str | None] = mapped_column(String(100))
+    # The host installs signed agent releases.
+    self_update: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     inventory_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     pending_updates: Mapped[int] = mapped_column(Integer, default=0)
@@ -523,6 +527,7 @@ class PatchPolicy(Base):
     kev_action: Mapped[str] = mapped_column(String(20), default="notify", server_default="notify")
     urgent_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     urgent_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    update_agent: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=now_utc, onupdate=now_utc
@@ -579,6 +584,22 @@ class OperatorGrant(Base):
     expiry_alerted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (UniqueConstraint("host_group", "issued_at"),)
+
+
+class AgentRelease(Base):
+    """An agent file with the release an operator signed for it offline."""
+
+    __tablename__ = "agent_releases"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    version: Mapped[str] = mapped_column(String(20), unique=True)
+    sha256: Mapped[str] = mapped_column(String(64))
+    size: Mapped[int] = mapped_column(Integer)
+    payload: Mapped[str] = mapped_column(Text)
+    signature: Mapped[str] = mapped_column(Text)
+    content: Mapped[bytes] = mapped_column(LargeBinary)
+    created_by: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
 
 class KevEntry(Base):

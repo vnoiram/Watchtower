@@ -286,6 +286,8 @@ def create_host_task(
     host = _lock_host(db, host_id)
     if host.status != fleet.HOST_ACTIVE:
         raise problem(409, "Conflict", "Host is revoked")
+    if payload.task_type == "update_agent" and not fleet.latest_release(db):
+        raise problem(409, "Conflict", "No agent release has been uploaded")
     now = models.now_utc()
     task = models.HostTask(
         host_id=host.id,

@@ -1,3 +1,4 @@
+import base64
 import secrets
 from dataclasses import dataclass
 from datetime import timedelta
@@ -20,6 +21,8 @@ from api.app.services.audit import audit
 router = APIRouter(prefix="/agent", tags=["agent"])
 
 AGENT_PATH = "/v1/agent"
+# The release upload is bounded here too: its body is read before the caller is checked.
+BOUNDED_PATHS = (AGENT_PATH, "/v1/agent-releases")
 MAX_BODY_BYTES = 1024 * 1024
 CREDENTIAL_PREFIX = "wta_"
 INVENTORY_REQUEST_AFTER = timedelta(hours=12)
@@ -32,11 +35,12 @@ FACT_FIELDS = (
     "agent_version",
     "boot_id",
     "grant_group",
+    "self_update",
 )
 
 
 class AgentBodyLimitMiddleware:
-    """Bound agent request bodies before FastAPI reads them (enrollment is unauthenticated)."""
+    """Bound request bodies before FastAPI reads them (enrollment is unauthenticated)."""
 
     def __init__(self, app):
         self.app = app
@@ -90,8 +94,9 @@ def _is_agent_path(scope) -> bool:
     if root_path and path.startswith(root_path):
         candidates.append(path[len(root_path) :])
     return any(
-        candidate == AGENT_PATH or candidate.startswith(AGENT_PATH + "/")
+        candidate == bounded or candidate.startswith(bounded + "/")
         for candidate in candidates
+        for bounded in BOUNDED_PATHS
     )
 
 
@@ -290,8 +295,10 @@ def _next_task(
         task.status = fleet.TASK_DISPATCHED
         task.dispatched_at = now
         audit(db, f"host:{host.id}", "agent", "host_task.dispatch", "host_task", str(task.id))
-    grant = None
-    if task.task_type != "refresh_inventory":
+    grant = release = None
+    if task.task_type == "update_agent":
+        release = fleet.latest_release(db)
+    elif task.task_type != "refresh_inventory":
         grant = fleet.latest_grant(db, host.host_group)
     return schemas_fleet.AgentTask(
         id=task.id,
@@ -299,7 +306,22 @@ def _next_task(
         parameters=task.parameters,
         reboot_within_seconds=max(0, int((fleet.aware(task.expires_at) - now).total_seconds())),
         grant={"payload": grant.payload, "signature": grant.signature} if grant else None,
+        release={"payload": release.payload, "signature": release.signature} if release else None,
     )
+
+
+@router.post("/release", response_model=schemas_fleet.AgentReleaseContent)
+def download_release(
+    payload: schemas_fleet.AgentReleaseRequest,
+    _: AgentIdentity = Depends(get_agent),
+    db: Session = Depends(get_db),
+):
+    content = db.scalar(
+        select(models.AgentRelease.content).where(models.AgentRelease.version == payload.version)
+    )
+    if content is None:
+        raise problem(404, "Not Found", "No such release")
+    return schemas_fleet.AgentReleaseContent(content=base64.b64encode(content).decode())
 
 
 @router.post("/tasks/{task_id}/result")

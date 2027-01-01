@@ -242,7 +242,7 @@ curl -sS -X POST https://tower.example.com/v1/operator-grants \
 
 タワーは構造だけを確認し、**署名は検証しません**。アップロードが受理されても全ホストが拒否することがあるため、task の結果を確認してください。各 task には、ホストのグループの最新の許可書が付きます。その許可書の期限が 14 日以内になり、要求するホストがグループにある場合、タワーは一度だけ通知します。新しい許可書に署名してアップロードすれば更新できます。
 
-agent は、更新の適用、サービスの再起動、OS の再起動のそれぞれの直前に、許可書が有効でルールが今開いていることを確認します。許可されない task は `no valid operator grant: ...` で失敗し、policy の失敗上限に数えられるため、policy の枠 (と `run-now`) は署名した枠の中に収めてください。長い更新の途中で枠が閉じた場合、更新は最後まで実行し、サービスや OS の再起動は行わずに task の結果へ記録します。inventory の更新に許可書は不要です。
+agent は、更新の適用、サービスの再起動、OS の再起動のそれぞれの直前に、許可書が有効でルールが今開いていることを確認します。許可されない task は `no valid operator grant: ...` で失敗し、policy の失敗上限に数えられるため、policy の枠 (と `run-now`) は署名した枠の中に収めてください。長い更新の途中で枠が閉じた場合、更新は最後まで実行し、サービスや OS の再起動は行わずに task の結果へ記録します。inventory の更新に許可書は不要です。署名付き agent リリースの適用 (後述) にも不要です。
 
 **鍵の交換**: 新旧の modulus を 1 つの鍵ファイルに並べ (`{"operator_keys": ["...", "..."]}`、5 個まで)、全ホストに登録します。新しい鍵で署名してアップロードした後、新しい鍵だけのファイルを登録します。紛失・盗難された鍵は、ホスト側でしか削除できません。
 
@@ -257,9 +257,49 @@ agent は、更新の適用、サービスの再起動、OS の再起動のそ�
 
 受容している制限: ホストは見た中で最新の許可書を state ファイルに記録するため、そのファイルを失うか agent をアンインストールすると、期限内の古い許可書が再び受理されます。ホストの時計は信頼します (1 日より先の日付の許可書は拒否します)。
 
+### agent の自己更新 (Linux)
+
+Linux ホストは、あなたが署名した新しい agent に自分を置き換えられます。ホスト側で明示的に許可しない限り無効で、タワーはリリースを作ることも改変することもできません。
+
+**有効化**には前節の運用者の公開鍵の登録が必要です。そのため、そのホストではパッチ適用・サービス再起動・OS 再起動にも許可書が必要になります。先にタワーを更新してください (`alembic upgrade head` の後、`api` と `fleet` を再起動)。agent は 0.3.0 以上が必要なので、最初の導入は `install.sh` で行います。
+
+```bash
+sudo agent/install.sh --operator-key operator-key.json --grant-group web --allow-self-update
+```
+
+取り消すには、agent の `config.json` の `allow_actions` から `update_agent` を削除します。
+
+**リリース**: オフラインのマシンで agent のファイルに署名し、結果を管理者トークンでアップロードします。バージョンはそのファイルの `AGENT_VERSION` の行 (`x.y.z`) なので、リリースのたびに上げてください。
+
+```bash
+python3 scripts/operator_sign.py release --private operator.pem \
+  --agent agent/watchtower_agent.py --out release.json
+python3 scripts/operator_sign.py show --public operator-key.json release.json
+curl -sS -X POST https://tower.example.com/v1/agent-releases \
+  -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
+  --data-binary @release.json
+```
+
+アップロード済みのリリースは `GET /v1/agent-releases` で一覧できます。タワーは最も高いバージョンを配布します。ファイルは 512 KiB まで。アップロードしたバージョンは変更も取り下げもできないため、より高いバージョンを公開してください。タワーが確認するのはサイズとハッシュのみで、**署名は検証しません**。
+
+**展開**: パッチポリシーに `"update_agent": true` を設定します (`PATCH /v1/patch-policies/{id}`)。通常と `run-now` のウィンドウ (緊急ウィンドウは除く) で、有効化済みかつ古いバージョンのホストを、パッチ適用より先に更新します。ring・soak 時間・同時実行数・失敗上限はパッチ適用と共通です。1 台だけ更新する場合は `POST /v1/hosts/{id}/tasks` に `{"task_type": "update_agent"}` を送ります。許可書は不要で、リリースへの署名が承認にあたります。したがって侵害されたタワーは、あなたが署名したより新しいリリースを有効化済みホストへいつでも配れますが、古いもの・改変したもの・署名のないものは配れません。テスト済みのファイルだけに署名してください。
+
+ホストは署名・サイズ・ハッシュを検証し、新しいファイルを一度試行します (`trial`: 設定を読んで checkin するだけです)。成功した場合のみ、現在のファイルを `/opt/watchtower-agent/watchtower_agent.py.previous` として残し、新しいファイルに差し替えます。結果は次回、新しいファイルが報告します。
+
+**失敗時**: 差し替え前の失敗では古い agent が残り、タスクは理由付きで失敗します。試行に成功した新ファイルがその後動かない場合は結果が届かず、`FLEET_TASK_TIMEOUT_MINUTES` の経過後にタスクが失敗になります。どちらもポリシーの失敗上限に数えます。再開したポリシーは次のウィンドウで同じリリースを再び試すので、先に修正した上位バージョンを公開するか、`update_agent` を `false` にしてください。以前の agent に手動で戻すには次を実行します。
+
+```bash
+sudo systemctl stop watchtower-agent.timer    # OpenRC: sudo rc-service watchtower-agent stop
+cd /opt/watchtower-agent
+sudo cp watchtower_agent.py.previous watchtower_agent.py
+sudo systemctl start watchtower-agent.timer   # OpenRC: sudo rc-service watchtower-agent start
+```
+
+更新されるのは `watchtower_agent.py` だけです。systemd ユニット、OpenRC スクリプト、`install.sh`、Windows agent は対象外なので、インストーラで更新してください。OpenRC のデーモンは実行のたびに新しいファイルを起動しますが、デーモン自身のループは再起動するまで古いままです。
+
 ### 制限
 
-メンテナンスウィンドウは UTC のみです。更新のロールバックはありません。task に署名はなく、完全性は TLS とタワーのデータベースに依存します。task にできることの上限は、運用者の署名付き許可書で定められます。後続の ring には、カナリアで検証した版より新しい版が届くことがあります。agent 自身の自動更新はありません。
+メンテナンスウィンドウは UTC のみです。更新のロールバックはありません。task に署名はなく、完全性は TLS とタワーのデータベースに依存します。task にできることの上限は、運用者の署名付き許可書で定められます。後続の ring には、カナリアで検証した版より新しい版が届くことがあります。agent の自己更新は Linux のみで、対象は agent のファイルだけです。自動ロールバックはありません。
 
 ## ローカルチェック
 

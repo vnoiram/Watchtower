@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create the operator key and sign host grants. Run offline, never on the tower.
+"""Create the operator key and sign host grants and agent releases. Run offline, never on the tower.
 
 Needs the openssl command line tool, which asks for the passphrase itself.
 """
@@ -7,8 +7,10 @@ Needs the openssl command line tool, which asks for the passphrase itself.
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import contextlib
+import hashlib
 import json
 import os
 import subprocess
@@ -111,18 +113,69 @@ def grant(args):
     print("wrote %s, valid until %s" % (args.out, when(payload["expires_at"])))
 
 
+def agent_version(source):
+    """The AGENT_VERSION a file declares, read without running it."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError) as exc:
+        raise agent.AgentError("the agent file does not parse: %s" % exc) from None
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and any(getattr(target, "id", None) == "AGENT_VERSION" for target in node.targets)
+            and isinstance(node.value, ast.Constant)
+            and agent.release_version(node.value.value)
+        ):
+            return node.value.value
+    raise agent.AgentError('the agent file has no AGENT_VERSION = "x.y.z"')
+
+
+def release(args):
+    with open(args.agent, "rb") as handle:
+        content = handle.read()
+    if len(content) > agent.MAX_RELEASE:
+        raise agent.AgentError("the agent file is larger than %d bytes" % agent.MAX_RELEASE)
+    payload = {
+        "type": agent.RELEASE_TYPE,
+        "version": agent_version(content),
+        "sha256": hashlib.sha256(content).hexdigest(),
+        "size": len(content),
+        "issued_at": int(time.time()),
+    }
+    document = sign(args.private, json.dumps(payload, separators=(",", ":")).encode())
+    print("Enter the passphrase once more to check the result.", file=sys.stderr)
+    agent.open_release(document, agent.parse_operator_keys([modulus_of(args.private)]))
+    document["content"] = base64.b64encode(content).decode()
+    with open(args.out, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(document) + "\n")
+    print("wrote %s, agent %s" % (args.out, payload["version"]))
+
+
 def when(seconds):
     return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def show(args):
     keys = agent.read_operator_key(args.public)
-    payload = agent.open_grant(read_json(args.file), keys)
+    document = read_json(args.file)
+    content = document.pop("content", None) if isinstance(document, dict) else None
+    data = agent.open_signed(document, keys, "document")
+    if isinstance(data, dict) and data.get("type") == agent.RELEASE_TYPE:
+        payload = agent.open_release(document, keys)
+        if content is not None:
+            try:
+                raw = base64.b64decode(content, validate=True)
+            except (TypeError, ValueError):
+                raise agent.AgentError("the agent file is not valid base64") from None
+            agent.check_content(raw, payload)
+    else:
+        payload = agent.open_grant(document, keys)
     print(json.dumps(payload, indent=2))
-    expired = " (EXPIRED)" if payload["expires_at"] <= time.time() else ""
     print("signature: valid")
     print("issued:  " + when(payload["issued_at"]))
-    print("expires: " + when(payload["expires_at"]) + expired)
+    if "expires_at" in payload:
+        expired = " (EXPIRED)" if payload["expires_at"] <= time.time() else ""
+        print("expires: " + when(payload["expires_at"]) + expired)
 
 
 def build_parser():
@@ -139,6 +192,11 @@ def build_parser():
     command.add_argument("--days", required=True, type=int, help="validity, 1 to 400")
     command.add_argument("--out", required=True)
     command.set_defaults(run=grant)
+    command = commands.add_parser("release", help="sign an agent file for self-updates")
+    command.add_argument("--private", required=True)
+    command.add_argument("--agent", required=True, help="the watchtower_agent.py to release")
+    command.add_argument("--out", required=True)
+    command.set_defaults(run=release)
     command = commands.add_parser("show", help="verify a signed document and print it")
     command.add_argument("--public", required=True)
     command.add_argument("file")
