@@ -96,7 +96,7 @@ Copy `.env.example` to `.env` and adjust values for your environment. Important 
 
 ## Host Fleet
 
-An agent on each Linux host (systemd; apt or dnf; Python 3.8+) polls the tower every five minutes. The tower shows pending updates and can apply them, restart the services left running on old code, and reboot when required.
+An agent on each Linux host (systemd or OpenRC; apt, dnf, zypper, pacman or apk; Python 3.8+) polls the tower every five minutes. The tower shows pending updates and can apply them, restart the services left running on old code, and reboot when required.
 
 Safe defaults:
 
@@ -136,6 +136,16 @@ Safe defaults:
 
 6. Set `FLEET_ACTIONS_ENABLED=true` and recreate the `api` and `fleet` containers.
 
+Distribution notes:
+
+- Arch, openSUSE Tumbleweed and Alpine do not say which updates fix security issues: every pending update counts as one, and `scope=security` upgrades the whole system (a partial upgrade is not safe on Arch). Tumbleweed upgrades with `dup`, which may remove packages; the task result lists them.
+- openSUSE Leap and SLE apply security patches with `zypper patch --with-interactive --category security` (this includes kernel patches).
+- The agent needs Python 3.8 or later: on Alpine `apk add python3` first, on Leap 15 install `python311` (keep `libexpat1` updated). The installer picks a suitable interpreter.
+- Arch updates are checked against a private copy of the package database, so the system one is only synced when an upgrade runs. `.pacnew` and `.apk-new` files are counted in the task result, not merged.
+- When a package hook or scriptlet fails (an initramfs build, for instance), the agent does not reboot automatically until the host has been rebooted by hand or by a `reboot` task, so check the boot files first.
+- After a run that was cut off (for example by a power failure), the next one on apt or dnf first repairs the package database. A power failure in the middle of an Arch upgrade can leave the machine unbootable or its package database damaged; that needs manual repair.
+- Image-based systems (transactional-update with a read-only root, OSTree, NixOS) are not supported.
+
 Ring 0 is patched first; a higher ring follows only after every lower-ring host is online and either has nothing to do or succeeded at least `soak_minutes` ago. Each policy runs at most once per host per window.
 
 - Urgent fix: `POST /v1/patch-policies/{id}/run-now` opens a window immediately (`{"duration_minutes": 180}`). Rings, concurrency and the failure limit still apply.
@@ -147,7 +157,7 @@ Ring 0 is patched first; a higher ring follows only after every lower-ring host 
 
 ### Limits
 
-No Windows support. Windows are UTC only. Updates are not rolled back. Tasks are not signed, so their integrity rests on TLS and the tower database. Later rings may receive newer package versions than the canary tested. The agent does not update itself.
+No Windows support. Maintenance windows are UTC only. Updates are not rolled back. Tasks are not signed, so their integrity rests on TLS and the tower database. Later rings may receive newer package versions than the canary tested. The agent does not update itself.
 
 ## Local Checks
 

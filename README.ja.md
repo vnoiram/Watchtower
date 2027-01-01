@@ -94,7 +94,7 @@ API は `/v1` 配下に namespaced されています。`.env` に `API_TOKEN` �
 
 ## ホストフリート
 
-各 Linux ホスト (systemd、apt または dnf、Python 3.8 以上) の agent が 5 分ごとにタワーへ問い合わせます。タワーは未適用の更新を表示し、更新の適用、古いコードのまま動いているサービスの再起動、必要な場合の OS 再起動を実施できます。
+各 Linux ホスト (systemd または OpenRC、apt・dnf・zypper・pacman・apk のいずれか、Python 3.8 以上) の agent が 5 分ごとにタワーへ問い合わせます。タワーは未適用の更新を表示し、更新の適用、古いコードのまま動いているサービスの再起動、必要な場合の OS 再起動を実施できます。
 
 安全側の既定値:
 
@@ -134,6 +134,16 @@ API は `/v1` 配下に namespaced されています。`.env` に `API_TOKEN` �
 
 6. `FLEET_ACTIONS_ENABLED=true` を設定し、`api` と `fleet` のコンテナを作り直します。
 
+ディストリビューションごとの注意:
+
+- Arch、openSUSE Tumbleweed、Alpine はどの更新がセキュリティ修正かを示さないため、未適用の更新をすべてセキュリティ更新として扱い、`scope=security` でもシステム全体を更新します (Arch の部分更新は安全ではありません)。Tumbleweed は `dup` で更新するためパッケージが削除されることがあり、task の結果に一覧が記録されます。
+- openSUSE Leap と SLE は `zypper patch --with-interactive --category security` (this includes kernel patches) でセキュリティパッチを適用します。
+- agent には Python 3.8 以上が必要です。Alpine では先に `apk add python3`、Leap 15 では `python311` を導入してください (`libexpat1` も最新にしておくこと)。installer が適切なインタプリタを選びます。
+- Arch の更新確認は専用のパッケージデータベースで行い、システム側のデータベースは更新を適用するときにだけ同期します。`.pacnew` と `.apk-new` のファイルはマージせず、件数を task の結果に記録します。
+- パッケージのフックや scriptlet (initramfs の生成など) が失敗した場合、手動または `reboot` task でホストが再起動されるまで agent は自動再起動しません。起動関連のファイルを確認してから再起動してください。
+- 停電などで適用が中断した場合、apt と dnf では次回の適用時に先にパッケージデータベースを修復します。Arch では更新の途中で電源が落ちると、起動できなくなったりパッケージデータベースが壊れたりすることがあり、手動での復旧が必要です。
+- イメージベースのシステム (ルートが読み取り専用の transactional-update、OSTree、NixOS) には対応していません。
+
 まず ring 0 に適用します。上位の ring は、下位の ring の全ホストがオンラインで、かつ作業がないか、成功してから `soak_minutes` 以上経過している場合にのみ進みます。1 つの枠で policy が同じホストを処理するのは 1 回までです。
 
 - 緊急対応: `POST /v1/patch-policies/{id}/run-now` で直ちに枠を開きます (`{"duration_minutes": 180}`)。ring、同時実行数、失敗上限は維持されます。
@@ -145,7 +155,7 @@ API は `/v1` 配下に namespaced されています。`.env` に `API_TOKEN` �
 
 ### 制限
 
-Windows には対応していません。枠は UTC 固定です。更新のロールバックはありません。task に署名はなく、完全性は TLS とタワーのデータベースに依存します。後続の ring には、カナリアで検証した版より新しい版が届くことがあります。agent 自身の自動更新はありません。
+Windows には対応していません。メンテナンスウィンドウは UTC のみです。更新のロールバックはありません。task に署名はなく、完全性は TLS とタワーのデータベースに依存します。後続の ring には、カナリアで検証した版より新しい版が届くことがあります。agent 自身の自動更新はありません。
 
 ## ローカルチェック
 

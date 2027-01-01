@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+# shellcheck shell=sh disable=SC2034
+
+name="Watchtower host agent"
+supervisor=supervise-daemon
+command=/usr/bin/python3
+command_args="-I /opt/watchtower-agent/watchtower_agent.py daemon"
+pidfile=/run/watchtower-agent.pid
+respawn_delay=30
+respawn_max=0
+# Give a running package transaction time to finish before anything is killed.
+retry="TERM/900/KILL/10"
+output_log=/var/log/watchtower-agent.log
+error_log=/var/log/watchtower-agent.log
+
+# shellcheck disable=SC2035  # "*" is OpenRC syntax, not a glob
+depend() {
+    # "use" and "after" only: restarting another service must never restart the agent.
+    use net
+    after *
+}

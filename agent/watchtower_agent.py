@@ -12,6 +12,7 @@ import http.client
 import ipaddress
 import json
 import os
+import random
 import re
 import signal
 import ssl
@@ -20,9 +21,12 @@ import sys
 import tempfile
 import time
 import urllib.parse
+import uuid
+import xml.etree.ElementTree as ElementTree
 
 AGENT_VERSION = "0.1.0"
 OWN_UNIT = "watchtower-agent.service"
+OWN_RC_SERVICE = "watchtower-agent"
 
 TASK_TYPES = ("refresh_inventory", "apply_patches", "restart_services", "reboot")
 KNOWN_ACTIONS = ("apply_patches", "restart_services", "reboot")
@@ -71,6 +75,36 @@ PROTECTED_UNITS = (
     "iscsid",
     "multipathd",
 )
+
+# Boot-time and device services that only exist under OpenRC.
+# A logout during a systemd or libc upgrade can leave these failed; they say nothing about health.
+SESSION_UNITS = ("user@*.service", "user-runtime-dir@*.service", "session-*.scope")
+OPENRC_PROTECTED = (
+    "udev*",
+    "mdev*",
+    "hwdrivers",
+    "devfs",
+    "modules",
+    "modloop",
+    "root",
+    "localmount",
+    "netmount",
+    "bootmisc",
+    "local",
+    "elogind",
+)
+# Only these: "*-keyring" would also match gnome-keyring and cause a partial upgrade.
+PACMAN_KEYRINGS = (
+    "archlinux-keyring",
+    "archlinuxarm-keyring",
+    "manjaro-keyring",
+    "endeavouros-keyring",
+    "cachyos-keyring",
+    "chaotic-keyring",
+)
+DAEMON_START_DELAY = 60
+DAEMON_INTERVAL = 300
+DAEMON_RUN_LIMIT = 3 * 3600
 
 MAX_BODY = 1024 * 1024
 MAX_RESPONSE = 1024 * 1024
@@ -203,6 +237,8 @@ def fresh_state():
         "finished": [],
         "unresolved_reboot_reasons": [],
         "lost": False,
+        "interrupted_upgrade": False,
+        "hook_failed_boot": None,
         "inventory_at": None,
         "inventory_tried_at": None,
         "inventory_due": False,
@@ -252,6 +288,8 @@ def parse_state(text):
     unresolved = state["unresolved_reboot_reasons"]
     if not isinstance(unresolved, list) or not all(isinstance(item, str) for item in unresolved):
         raise ValueError("invalid unresolved reboot reasons")
+    if state["hook_failed_boot"] is not None and not isinstance(state["hook_failed_boot"], str):
+        raise ValueError("invalid hook failure marker")
     for key in ("inventory_at", "inventory_tried_at"):
         if state[key] is not None and not isinstance(state[key], (int, float)):
             raise ValueError("invalid " + key)
@@ -749,6 +787,8 @@ class DnfBackend:
     STRICT = "--setopt=*.skip_if_unavailable=False"
     # Obsoletes processing removes the replaced package.
     NO_OBSOLETES = "--setopt=obsoletes=False"
+    interrupted = False
+    hook_failed = False
 
     def __init__(self, run):
         self.run = run
@@ -801,11 +841,24 @@ class DnfBackend:
         ]
 
     def upgrade(self, scope):
+        output = ""
+        if self.interrupted:
+            # A transaction cut off midway leaves both versions installed, which upgrade ignores.
+            check = ["dnf", "-q", "--disablerepo=*", "check", "--duplicates"]
+            if self.run(check, QUERY_TIMEOUT).returncode == 1:
+                argv = ["dnf", "-y", self.STRICT, "--setopt=clean_requirements_on_remove=False"]
+                with defer_sigterm():
+                    repaired = self.run(argv + ["remove", "--duplicates"], UPGRADE_TIMEOUT)
+                output = repaired.output
+                self.hook_failed = "scriptlet failed" in output
+                if repaired.returncode != 0 or repaired.timed_out:
+                    error = "could not repair the interrupted package state (exit %s)"
+                    return error % repaired.returncode, output, 0
         updates = self.list_updates()
         if scope == "security":
             updates = [item for item in updates if item["security"]]
         if not updates:
-            return None, "", 0
+            return None, output, 0
         argv = ["dnf", "-y", self.STRICT, self.NO_OBSOLETES, "upgrade"]
         if scope == "security":
             argv.append("--security")
@@ -814,7 +867,10 @@ class DnfBackend:
         error = None
         if result.returncode != 0 or result.timed_out:
             error = "package upgrade failed (exit %s)" % result.returncode
-        return error, result.output, len(updates)
+        output += result.output
+        # dnf4 still exits 0 here, and an initramfs is built by such a scriptlet.
+        self.hook_failed = "scriptlet failed" in output
+        return error, output, len(updates)
 
     def reboot_hint(self):
         """True/False from needs-restarting, or None when it is not available."""
@@ -826,6 +882,317 @@ class DnfBackend:
         # A missing plugin also exits 1, so require the actual verdict.
         if result.returncode == 1 and "reboot is required" in result.output.lower():
             return True
+        return None
+
+
+def count_files(root, suffix):
+    return sum(1 for _, _, names in os.walk(root) for name in names if name.endswith(suffix))
+
+
+def parse_zypper_xml(text):
+    # Entity declarations are the only way to make the stdlib parser expand without bound.
+    if "<!DOCTYPE" in text or "<!ENTITY" in text:
+        raise AgentError("zypper output contains a document type declaration")
+    try:
+        return ElementTree.fromstring(text)
+    except (ElementTree.ParseError, ValueError):
+        raise AgentError("cannot parse zypper output") from None
+
+
+def update_entry(name, current, candidate, security):
+    return {"name": name, "current": current, "candidate": candidate, "security": security}
+
+
+class ZypperBackend:
+    name = "zypper"
+    ENV = {"ZYPP_LOCK_TIMEOUT": "300"}
+    # 100-103 are notices; 103 means zypper itself was updated and has to be run again.
+    SUCCESS = (0, 100, 101, 102, 103)
+    ATTEMPTS = 4
+
+    def __init__(self, run, rolling=False):
+        self.run = run
+        self.rolling = rolling
+        self.notes = {}
+
+    def _zypper(self, args, timeout):
+        return self.run(["zypper", "--non-interactive"] + args, timeout, self.ENV)
+
+    def refresh(self):
+        checked(self._zypper(["refresh"], REFRESH_TIMEOUT), "zypper refresh")
+
+    def _xml(self, args):
+        result = self._zypper(["--no-refresh", "--xmlout"] + args, QUERY_TIMEOUT)
+        checked(result, "zypper " + args[0])
+        return parse_zypper_xml(result.stdout)
+
+    def pending(self):
+        if self.rolling:
+            return self._dist_upgrade_plan()
+        updates = [
+            update_entry(
+                item.get("name", ""), item.get("edition-old"), item.get("edition", ""), False
+            )
+            for item in self._xml(["list-updates"]).iter("update")
+            if item.get("kind") == "package"
+        ]
+        updates += [
+            update_entry("patch:" + item.get("name", ""), None, item.get("edition", ""), True)
+            for item in self._xml(["list-patches"]).iter("update")
+            if item.get("kind") == "patch"
+            and item.get("category") == "security"
+            and item.get("status") == "needed"
+        ]
+        return updates
+
+    def _dist_upgrade_plan(self):
+        """list-updates misses what dup would do, so ask dup itself."""
+        root = self._xml(["dup", "--dry-run", "--no-allow-vendor-change"])
+        updates, removed = [], []
+        for section in root.iter("install-summary"):
+            for group in section:
+                for item in group.findall("solvable"):
+                    if item.get("type") != "package":
+                        continue
+                    if group.tag == "to-remove":
+                        removed.append(item.get("name", ""))
+                    elif group.tag != "to-install" and group.tag != "to-reinstall":
+                        # Rolling releases do not mark security fixes.
+                        updates.append(
+                            update_entry(
+                                item.get("name", ""),
+                                item.get("edition-old"),
+                                item.get("edition", ""),
+                                True,
+                            )
+                        )
+        if removed:
+            self.notes["removed_packages"] = removed
+        return updates
+
+    def list_updates(self):
+        self.refresh()
+        return self.pending()
+
+    def upgrade(self, scope):
+        self.refresh()
+        updates = self.pending()
+        if scope == "security":
+            updates = [item for item in updates if item["security"]]
+        if not updates:
+            return None, "", 0
+        if self.rolling:
+            args = ["dup", "--no-allow-vendor-change"]
+        elif scope == "security":
+            # Kernel patches are flagged interactive and would otherwise be skipped silently.
+            args = ["patch", "--with-interactive", "--category", "security"]
+        else:
+            args = ["update"]
+        output = ""
+        with defer_sigterm():
+            for _ in range(self.ATTEMPTS):
+                result = self._zypper(["--no-refresh"] + args, UPGRADE_TIMEOUT)
+                output += result.output
+                # 107: a %post or %posttrans scriptlet failed.
+                self.hook_failed = result.returncode == 107
+                if result.returncode != 103 or result.timed_out:
+                    break
+        error = None
+        if result.timed_out or result.returncode not in self.SUCCESS:
+            error = "package upgrade failed (exit %s)" % result.returncode
+        elif result.returncode == 103:
+            error = "zypper kept asking to be run again"
+        return error, output, len(updates)
+
+    def reboot_hint(self):
+        result = self._zypper(["--no-refresh", "needs-rebooting"], QUERY_TIMEOUT)
+        return {0: False, 102: True}.get(result.returncode)
+
+
+PACMAN_LINE_RE = re.compile(r"^(\S+) (\S+) -> (\S+)$")
+
+
+def parse_pacman_upgrades(text):
+    """Lines of "pacman -Qu"; ignored packages carry a suffix and do not match."""
+    matches = (PACMAN_LINE_RE.match(line) for line in text.splitlines())
+    # No security information exists, so every update has to count as one.
+    return [update_entry(m.group(1), m.group(2), m.group(3), True) for m in matches if m]
+
+
+class PacmanBackend:
+    name = "pacman"
+    LOCK_POLLS = 30
+
+    def __init__(self, run, paths, sleep=time.sleep):
+        self.run = run
+        self.paths = paths
+        self.sleep = sleep
+        self.notes = {}
+
+    def _running(self):
+        proc = self.paths("/proc")
+        try:
+            entries = os.listdir(proc)
+        except OSError:
+            return True
+        return any(
+            read_text(os.path.join(proc, entry, "comm")).strip() == "pacman"
+            for entry in entries
+            if entry.isdigit()
+        )
+
+    def _system_db(self):
+        result = self.run(["pacman-conf", "DBPath"], QUERY_TIMEOUT)
+        path = result.stdout.strip()
+        return path if result.returncode == 0 and path.startswith("/") else "/var/lib/pacman/"
+
+    def _private_db(self):
+        """A database of our own: syncing the system one would leave a partial upgrade behind."""
+        cache = self.paths("/var/cache/watchtower-agent")
+        # Not below the state directory: pacman downloads as an unprivileged user.
+        directory = os.path.join(cache, "pacman")
+        for path in (cache, directory):
+            os.makedirs(path, exist_ok=True)
+            os.chmod(path, 0o755)
+        link = os.path.join(directory, "local")
+        target = os.path.join(self._system_db(), "local")
+        if not (os.path.islink(link) and os.readlink(link) == target):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(link)
+            os.symlink(target, link)
+        lock = os.path.join(directory, "db.lck")
+        if os.path.exists(lock) and not self._running():
+            os.unlink(lock)
+        return directory
+
+    def list_updates(self):
+        directory = self._private_db()
+        checked(
+            self.run(
+                ["pacman", "-Sy", "--noconfirm", "--dbpath", directory, "--logfile", "/dev/null"],
+                REFRESH_TIMEOUT,
+            ),
+            "pacman -Sy",
+        )
+        result = self.run(["pacman", "-Qu", "--dbpath", directory], QUERY_TIMEOUT)
+        # Exit 1 without an error message means "nothing to upgrade".
+        if result.timed_out or result.returncode not in (0, 1) or "error:" in result.stderr:
+            raise AgentError("pacman -Qu failed: " + tail(result.output, 500))
+        return parse_pacman_upgrades(result.stdout)
+
+    def _boot_time(self):
+        for line in read_text(self.paths("/proc/stat")).splitlines():
+            if line.startswith("btime "):
+                return int(line.split()[1])
+        return 0
+
+    def wait_for_lock(self):
+        """Return False if the system database stays locked."""
+        lock = os.path.join(self.paths(self._system_db()), "db.lck")
+        for _ in range(self.LOCK_POLLS):
+            try:
+                created = os.stat(lock).st_mtime
+            except FileNotFoundError:
+                return True
+            # Left over from a power cut: older than this boot, and nobody is running.
+            if created < self._boot_time() and not self._running():
+                log("removing a database lock left over from before the last boot")
+                os.unlink(lock)
+                return True
+            self.sleep(10)
+        return False
+
+    def upgrade(self, scope):
+        updates = self.list_updates()
+        if not updates:
+            return None, "", 0
+        if not self.wait_for_lock():
+            return "the pacman database is locked", "", 0
+        installed = checked(self.run(["pacman", "-Qq"], QUERY_TIMEOUT), "pacman -Qq")
+        keyrings = [name for name in installed.stdout.split() if name in PACMAN_KEYRINGS]
+        # One block: stopping between the sync and -Su would leave a partial upgrade.
+        with defer_sigterm():
+            result = self.run(
+                ["pacman", "-Sy", "--needed", "--noconfirm"] + keyrings, UPGRADE_TIMEOUT
+            )
+            output = result.output
+            if result.returncode == 0 and not result.timed_out:
+                result = self.run(["pacman", "-Su", "--noconfirm"], UPGRADE_TIMEOUT)
+                output += result.output
+        self.notes["config_files_pending"] = count_files(self.paths("/etc"), ".pacnew")
+        # pacman exits 0 when a hook fails, which may mean an unbootable initramfs.
+        self.hook_failed = "error: command failed to execute correctly" in output
+        error = None
+        if result.returncode != 0 or result.timed_out:
+            error = "package upgrade failed (exit %s)" % result.returncode
+        elif self.hook_failed:
+            error = "a package scriptlet or hook failed"
+        return error, output, len(updates)
+
+    def reboot_hint(self):
+        return None
+
+
+APK_SCRIPT_ERROR_RE = re.compile(r"^ERROR: .*: (?:script )?exited with error", re.MULTILINE)
+APK_LINE_RE = re.compile(r"^(\S+?)-(\d[^-\s]*-r\d+)\s+<\s+(\S+)")
+
+
+def parse_apk_version(text):
+    matches = (APK_LINE_RE.match(line) for line in text.splitlines())
+    return [update_entry(m.group(1), m.group(2), m.group(3), True) for m in matches if m]
+
+
+class ApkBackend:
+    name = "apk"
+    hook_failed = False
+
+    def __init__(self, run, paths):
+        self.run = run
+        self.paths = paths
+        self.notes = {}
+
+    def _apk(self, args, timeout):
+        return self.run(["apk", "--wait", "300"] + args, timeout)
+
+    def refresh(self):
+        result = self._apk(["update"], REFRESH_TIMEOUT)
+        checked(result, "apk update")
+        if "WARNING: updating" in result.output:
+            raise AgentError("apk update could not fetch every index")
+
+    def pending(self):
+        result = checked(self._apk(["version", "-l", "<"], QUERY_TIMEOUT), "apk version")
+        return parse_apk_version(result.stdout)
+
+    def list_updates(self):
+        self.refresh()
+        return self.pending()
+
+    def upgrade(self, scope):
+        self.refresh()
+        with defer_sigterm():
+            # Reinstalls whatever an interrupted run left broken.
+            fixed = self._apk(["fix", "--no-interactive"], UPGRADE_TIMEOUT)
+        # apk 2 "fix" exits 0 even when a trigger such as mkinitfs fails.
+        self.hook_failed = bool(APK_SCRIPT_ERROR_RE.search(fixed.output))
+        hook_error = "a package scriptlet or hook failed"
+        if fixed.returncode != 0 or fixed.timed_out:
+            return "apk fix failed (exit %s)" % fixed.returncode, fixed.output, 0
+        updates = self.pending()
+        if not updates:
+            return hook_error if self.hook_failed else None, fixed.output, 0
+        with defer_sigterm():
+            result = self._apk(["upgrade", "--no-interactive"], UPGRADE_TIMEOUT)
+        self.notes["config_files_pending"] = count_files(self.paths("/etc"), ".apk-new")
+        self.hook_failed = self.hook_failed or bool(APK_SCRIPT_ERROR_RE.search(result.output))
+        error = None
+        if result.returncode != 0 or result.timed_out:
+            error = "package upgrade failed (exit %s)" % result.returncode
+        elif self.hook_failed:
+            error = hook_error
+        return error, fixed.output + result.output, len(updates)
+
+    def reboot_hint(self):
         return None
 
 
@@ -854,26 +1221,244 @@ def has_deleted_code(maps):
             len(fields) == 6
             and "x" in fields[1]
             and fields[5].endswith(" (deleted)")
-            and fields[5].startswith(("/usr/", "/lib/", "/lib64/", "/opt/"))
+            and fields[5].startswith(("/usr/", "/lib/", "/lib64/", "/bin/", "/sbin/", "/opt/"))
         ):
             return True
     return False
 
 
+def kernel_flavour(release):
+    """ "6.12.1-arch1-1" -> "arch", "6.6.63-0-lts" -> "lts"."""
+    for part in reversed(release.split("-")):
+        if re.search(r"[A-Za-z]", part):
+            return part.rstrip("0123456789").lower()
+    return ""
+
+
+class Systemd:
+    protected = PROTECTED_UNITS
+    maps_orphans = False
+
+    def __init__(self, paths, run):
+        self.paths = paths
+        self.run = run
+
+    def available(self):
+        return os.path.isdir(self.paths("/run/systemd/system"))
+
+    def failed_units(self):
+        result = checked(
+            self.run(
+                [
+                    "systemctl",
+                    "list-units",
+                    "--all",
+                    "--state=failed",
+                    "--plain",
+                    "--no-legend",
+                    "--no-pager",
+                ],
+                QUERY_TIMEOUT,
+            ),
+            "systemctl list-units",
+        )
+        units = [line.split()[0] for line in result.stdout.splitlines() if line.split()]
+        return sorted(unit for unit in units if unit != OWN_UNIT)
+
+    def unit_resolver(self):
+        def resolve(pid):
+            unit = unit_from_cgroup(read_text(self.paths("/proc/%s/cgroup" % pid)))
+            return None if unit == OWN_UNIT else unit, unit == OWN_UNIT
+
+        return resolve
+
+    def refuses_manual_stop(self, unit):
+        result = self.run(["systemctl", "show", "-p", "RefuseManualStop", "--", unit], 30)
+        return result.stdout.strip() == "RefuseManualStop=yes"
+
+    def try_restart(self, unit):
+        """Return (command succeeded, service left broken)."""
+        outcome = self.run(["systemctl", "try-restart", "--", unit], RESTART_TIMEOUT)
+        ok = outcome.returncode == 0 and not outcome.timed_out
+        state = self.run(["systemctl", "is-active", "--", unit], 30).stdout.strip()
+        # Units that merely refuse a manual restart stay active and are not a failure.
+        return ok, state in ("failed", "activating") or (not ok and state != "active")
+
+    def booting(self):
+        state = self.run(["systemctl", "is-system-running"], 30).stdout.strip()
+        return state in ("initializing", "starting")
+
+    def reboot(self):
+        return self.run(["systemctl", "reboot"], 60)
+
+
+class OpenRC:
+    protected = PROTECTED_UNITS + OPENRC_PROTECTED
+    maps_orphans = True
+
+    def __init__(self, paths, run):
+        self.paths = paths
+        self.run = run
+
+    def available(self):
+        return os.path.exists(self.paths("/run/openrc/softlevel"))
+
+    def _states(self):
+        result = checked(
+            self.run(["rc-status", "-C", "-f", "ini", "sysinit", "boot", "default"], QUERY_TIMEOUT),
+            "rc-status",
+        )
+        states = {}
+        for line in result.stdout.splitlines():
+            name, sep, state = line.partition("=")
+            if sep:
+                states[name.strip()] = state.strip()
+        return states
+
+    def failed_units(self):
+        # A service that failed to start is only "stopped", so enabled ones count too.
+        failed = {
+            name
+            for name, state in self._states().items()
+            if state.startswith(("crashed", "stopped", "failed"))
+        }
+        crashed = self.run(["rc-status", "-C", "--crashed"], QUERY_TIMEOUT)
+        # Exit 1 without output means that nothing crashed.
+        if crashed.timed_out or crashed.returncode not in (0, 1):
+            raise AgentError("rc-status --crashed failed")
+        failed.update(crashed.stdout.split())
+        return sorted(failed - {OWN_RC_SERVICE})
+
+    def _pidfiles(self):
+        """Map pid -> service from what start-stop-daemon and supervise-daemon recorded."""
+        found = {}
+        daemons = self.paths("/run/openrc/daemons")
+        options = self.paths("/run/openrc/options")
+        for service in _listdir(daemons):
+            for entry in _listdir(os.path.join(daemons, service)):
+                for line in read_text(os.path.join(daemons, service, entry)).splitlines():
+                    key, _, value = line.partition("=")
+                    if key == "pidfile":
+                        pid = read_text(self.paths(value)).strip()
+                        if pid.isdigit():
+                            found[pid] = service
+        for service in _listdir(options):
+            pid = read_text(os.path.join(options, service, "child_pid")).strip()
+            if pid.isdigit():
+                found[pid] = service
+        return found
+
+    def unit_resolver(self):
+        pidfiles = self._pidfiles()
+
+        def resolve(pid):
+            seen = set()
+            while pid not in seen and pid not in ("0", "1"):
+                seen.add(pid)
+                cgroup = read_text(self.paths("/proc/%s/cgroup" % pid))
+                match = re.search(r"/openrc[./]([^/\n]+)", cgroup)
+                service = match.group(1) if match else pidfiles.get(pid)
+                if service:
+                    return (None, True) if service == OWN_RC_SERVICE else (service, False)
+                status = read_text(self.paths("/proc/%s/status" % pid))
+                parent = re.search(r"^PPid:\s+(\d+)", status, re.MULTILINE)
+                pid = parent.group(1) if parent else "0"
+            return None, False
+
+        return resolve
+
+    def refuses_manual_stop(self, unit):
+        return False
+
+    def try_restart(self, unit):
+        # --nodeps: restarting dependants could take protected services down with them.
+        outcome = self.run(
+            ["rc-service", "--ifstarted", "--nodeps", unit, "restart"], RESTART_TIMEOUT
+        )
+        ok = outcome.returncode == 0 and not outcome.timed_out
+        status = self.run(["rc-service", unit, "status"], 30)
+        return ok, status.returncode != 0
+
+    def booting(self):
+        level = self.run(["rc-status", "-r"], 30).stdout.strip()
+        return level != "default" or any(
+            state.startswith("starting") for state in self._states().values()
+        )
+
+    def reboot(self):
+        return self.run(["reboot"], 60)
+
+
+def _listdir(path):
+    try:
+        return os.listdir(path)
+    except OSError:
+        return []
+
+
 class Host:
-    def __init__(self, paths, run, never_restart=(), uname=os.uname):
+    def __init__(self, paths, run, never_restart=(), uname=os.uname, statvfs=os.statvfs):
         self.paths = paths
         self.run = run
         self.never_restart = list(never_restart)
         self.uname = uname
+        self.statvfs = statvfs
         self.last_reasons = None
+        self.orphans = []
+
+    @property
+    def services(self):
+        if not os.path.isdir(self.paths("/run/systemd/system")):
+            openrc = OpenRC(self.paths, self.run)
+            if openrc.available():
+                return openrc
+        return Systemd(self.paths, self.run)
+
+    def _check_supported(self, release):
+        read_only = False
+        if os.path.exists(self.paths("/usr/sbin/transactional-update")):
+            read_only = bool(self.statvfs(self.paths.root).f_flag & os.ST_RDONLY)
+        if read_only or os.path.exists(self.paths("/run/ostree-booted")):
+            raise AgentError("unsupported: image-based system")
+        if release.get("ID") == "nixos":
+            raise AgentError("unsupported: image-based system")
 
     def backend(self):
-        if os.path.exists(self.paths("/usr/bin/apt-get")):
-            return AptBackend(self.run)
-        if os.path.exists(self.paths("/usr/bin/dnf")):
-            return DnfBackend(self.run)
-        raise AgentError("neither apt-get nor dnf is available")
+        release = self.os_release()
+        self._check_supported(release)
+        factories = {
+            "apt": (("/usr/bin/apt-get",), lambda: AptBackend(self.run)),
+            "dnf": (("/usr/bin/dnf",), lambda: DnfBackend(self.run)),
+            "zypper": (
+                ("/usr/bin/zypper",),
+                lambda: ZypperBackend(
+                    self.run,
+                    release.get("ID") in ("opensuse-tumbleweed", "opensuse-slowroll"),
+                ),
+            ),
+            "pacman": (("/usr/bin/pacman",), lambda: PacmanBackend(self.run, self.paths)),
+            "apk": (("/sbin/apk", "/usr/bin/apk"), lambda: ApkBackend(self.run, self.paths)),
+        }
+        families = {
+            "debian": "apt",
+            "ubuntu": "apt",
+            "fedora": "dnf",
+            "rhel": "dnf",
+            "centos": "dnf",
+            "suse": "zypper",
+            "opensuse": "zypper",
+            "sles": "zypper",
+            "arch": "pacman",
+            "alpine": "apk",
+        }
+        # The distribution decides first: a foreign package tool may have been added later.
+        identities = [release.get("ID", "")] + release.get("ID_LIKE", "").split()
+        preferred = [families[name] for name in identities if name in families]
+        for name in preferred + list(factories):
+            binaries, make = factories[name]
+            if any(os.path.exists(self.paths(binary)) for binary in binaries):
+                return make()
+        raise AgentError("no supported package manager is available")
 
     def has_systemd(self):
         return os.path.isdir(self.paths("/run/systemd/system"))
@@ -889,7 +1474,16 @@ class Host:
             value = read_text(self.paths(path)).strip()
             if value and value != "uninitialized":
                 return value[:64]
-        raise AgentError("this host has no machine-id")
+        if not isinstance(self.services, OpenRC):
+            raise AgentError("this host has no machine-id")
+        # Alpine ships none; keep one of our own.
+        own = os.path.join(self.paths.state_dir, "machine-id")
+        value = read_text(own).strip()
+        if not value:
+            ensure_dir(self.paths.state_dir)
+            value = uuid.uuid4().hex
+            atomic_write(own, value + "\n")
+        return value[:64]
 
     def os_release(self):
         text = read_text(self.paths("/etc/os-release")) or read_text(
@@ -925,31 +1519,25 @@ class Host:
         return facts
 
     def failed_units(self):
-        if not self.has_systemd():
-            return []
-        result = checked(
-            self.run(
-                [
-                    "systemctl",
-                    "list-units",
-                    "--all",
-                    "--state=failed",
-                    "--plain",
-                    "--no-legend",
-                    "--no-pager",
-                ],
-                QUERY_TIMEOUT,
-            ),
-            "systemctl list-units",
-        )
-        units = [line.split()[0] for line in result.stdout.splitlines() if line.split()]
-        return sorted(unit for unit in units if unit != OWN_UNIT)
+        services = self.services
+        return services.failed_units() if services.available() else []
+
+    def _in_container(self, pid):
+        """True only when the process is known to have a mount namespace other than PID 1's."""
+        try:
+            own = os.readlink(self.paths("/proc/%s/ns/mnt" % pid))
+            return own != os.readlink(self.paths("/proc/1/ns/mnt"))
+        except OSError:
+            return False
 
     def scan_stale(self):
         """Return (services running deleted code, whether PID 1 does)."""
-        units, init_stale = set(), False
-        if not self.has_systemd():
+        units, orphans, init_stale = set(), set(), False
+        self.orphans = []
+        services = self.services
+        if not services.available():
             return [], False
+        resolve = services.unit_resolver()
         proc = self.paths("/proc")
         for entry in os.listdir(proc):
             if not entry.isdigit():
@@ -959,26 +1547,47 @@ class Host:
             if entry == "1":
                 init_stale = True
                 continue
-            unit = unit_from_cgroup(read_text(os.path.join(proc, entry, "cgroup")))
-            if unit and unit != OWN_UNIT:
+            unit, own = resolve(entry)
+            if unit:
                 units.add(unit)
+            elif services.maps_orphans and not own and not self._in_container(entry):
+                orphans.add(read_text(os.path.join(proc, entry, "comm")).strip() or "unknown")
+        self.orphans = sorted(orphans)
         return sorted(units), init_stale
 
     def is_protected(self, unit):
         name = unit[: -len(".service")] if unit.endswith(".service") else unit
-        for pattern in PROTECTED_UNITS + tuple(self.never_restart):
+        services = self.services
+        for pattern in services.protected + tuple(self.never_restart):
             if pattern.endswith(".service"):
                 pattern = pattern[: -len(".service")]
             if fnmatch.fnmatchcase(name, pattern):
                 return True
         # Such a unit can never be restarted, so only a reboot gets rid of the old code.
-        return self.refuses_manual_stop(unit)
+        return services.refuses_manual_stop(unit)
 
-    def refuses_manual_stop(self, unit):
-        result = self.run(["systemctl", "show", "-p", "RefuseManualStop", "--", unit], 30)
-        return result.stdout.strip() == "RefuseManualStop=yes"
+    def _modules_kernel_reason(self):
+        running = self.uname().release
+        directory = self.paths("/lib/modules")
+        installed = [
+            name
+            for name in _listdir(directory)
+            if os.path.isdir(os.path.join(directory, name, "kernel"))
+        ]
+        same = [name for name in installed if kernel_flavour(name) == kernel_flavour(running)]
+        if not same:
+            # No packaged kernel of this flavour: a container or a custom kernel.
+            return None
+        newest = max(same, key=version_key)
+        if running not in installed:
+            return "the running kernel was replaced by " + newest
+        if version_key(newest) > version_key(running):
+            return "newer kernel installed: " + newest
+        return None
 
     def _kernel_reason(self, backend):
+        if backend.name in ("zypper", "pacman", "apk"):
+            return self._modules_kernel_reason()
         running = self.uname().release
         if backend.name == "apt":
             try:
@@ -1005,7 +1614,8 @@ class Host:
         backend = self.backend()
         hint = backend.reboot_hint()
         if hint:
-            reasons.append("needs-restarting reports a reboot is required")
+            tool = "zypper needs-rebooting" if backend.name == "zypper" else "needs-restarting"
+            reasons.append(tool + " reports a reboot is required")
         if hint is not False:
             # Listed even beside a needs-restarting verdict: a new version is a new reason.
             kernel = self._kernel_reason(backend)
@@ -1019,6 +1629,7 @@ class Host:
             for unit in units
             if self.is_protected(unit)
         ]
+        reasons += ["process without a service uses replaced libraries: " + n for n in self.orphans]
         self.last_reasons = reasons
         return reasons
 
@@ -1048,7 +1659,7 @@ def checkin_body(facts, inventory=None):
     updates = [
         {
             "name": item["name"][:MAX_NAME],
-            "current": item["current"][:MAX_NAME],
+            "current": None if item["current"] is None else item["current"][:MAX_NAME],
             "candidate": item["candidate"][:MAX_NAME],
             "security": item["security"],
         }
@@ -1187,6 +1798,8 @@ class Agent:
         """Settle a task left over from an earlier process. False means: do nothing yet."""
         running = self.state["running"]
         if running["phase"] == "executing":
+            if running.get("task_type") == "apply_patches":
+                self.state["interrupted_upgrade"] = True
             self.finish("failed", "interrupted", running["result"])
             return True
         boot_id = self.host.boot_id()
@@ -1204,16 +1817,16 @@ class Agent:
         result["rebooted"] = True
         try:
             deadline = self.monotonic() + BOOT_SETTLE
-            while self.host.has_systemd() and self.monotonic() < deadline:
-                state = self.host.run(["systemctl", "is-system-running"], 30).stdout.strip()
-                if state not in ("initializing", "starting"):
+            services = self.host.services
+            while services.available() and self.monotonic() < deadline:
+                if not services.booting():
                     break
                 self.sleep(5)
             reasons = self.host.reboot_reasons()
             # Whatever is still there was not cured by rebooting; do not loop on it.
             self.state["unresolved_reboot_reasons"] = reasons
             self.save()
-            new = sorted(set(self.host.failed_units()) - set(running["failed_before"]))
+            new = self.new_failures(running["failed_before"])
         except (AgentError, OSError) as exc:
             self.finish("failed", "post-reboot verification failed: %s" % exc, result)
             return
@@ -1224,6 +1837,13 @@ class Agent:
             self.finish("failed", "units failed after reboot", result)
         else:
             self.finish("succeeded", None, result)
+
+    def new_failures(self, before):
+        return sorted(
+            unit
+            for unit in set(self.host.failed_units()) - set(before)
+            if not any(fnmatch.fnmatchcase(unit, pattern) for pattern in SESSION_UNITS)
+        )
 
     def finish(self, status, error, result, task_id=None):
         """Persist the outcome; it is sent afterwards, possibly by a later run."""
@@ -1403,11 +2023,21 @@ class Agent:
         if task_type == "reboot":
             return self.reboot(result, deadline, ["requested by task"])
         if task_type == "apply_patches":
-            error, output, count = self.host.backend().upgrade(parameters["scope"])
+            backend = self.host.backend()
+            backend.interrupted = self.state["interrupted_upgrade"]
+            try:
+                error, output, count = backend.upgrade(parameters["scope"])
+            finally:
+                if getattr(backend, "hook_failed", False):
+                    # Cleared by any reboot: the stored id then no longer matches.
+                    self.state["hook_failed_boot"] = self.host.boot_id()
+                    self.save()
             result["output"] = tail(output)
             result["packages"] = count
+            result.update(getattr(backend, "notes", {}))
             if error:
                 return error
+            self.state["interrupted_upgrade"] = False
         restart = task_type == "restart_services"
         if task_type == "apply_patches" and parameters["restart_services"]:
             if "restart_services" in allowed:
@@ -1415,7 +2045,7 @@ class Agent:
             else:
                 result["restart_skipped"] = "restart_services is not allowed by local config"
         broken = self.restart_stale(result) if restart else []
-        new = sorted(set(self.host.failed_units()) - set(running["failed_before"]))
+        new = self.new_failures(running["failed_before"])
         result["new_failed_units"] = new
         reasons = self.host.reboot_reasons()
         self.forget_cleared_reasons(reasons)
@@ -1427,6 +2057,11 @@ class Agent:
             return None
         if parameters["reboot"] != "if_required":
             result["reboot_skipped"] = "the task does not permit a reboot"
+            return None
+        if self.state["hook_failed_boot"] == self.host.boot_id():
+            result["reboot_skipped"] = (
+                "a package hook failed since the last boot; check the boot files, then reboot"
+            )
             return None
         if set(reasons) <= set(self.state["unresolved_reboot_reasons"]):
             result["reboot_skipped"] = "a previous reboot did not clear: " + "; ".join(reasons)
@@ -1441,13 +2076,11 @@ class Agent:
         """try-restart stale units one by one; return those left broken."""
         units = [unit for unit in self.host.scan_stale()[0] if not self.host.is_protected(unit)]
         restarted, failed, broken = [], [], []
+        services = self.host.services
         for unit in units:
-            outcome = self.host.run(["systemctl", "try-restart", "--", unit], RESTART_TIMEOUT)
-            ok = outcome.returncode == 0 and not outcome.timed_out
-            state = self.host.run(["systemctl", "is-active", "--", unit], 30).stdout.strip()
+            ok, dead = services.try_restart(unit)
             (restarted if ok else failed).append(unit)
-            # Units that merely refuse a manual restart stay active and are not a failure.
-            if state in ("failed", "activating") or (not ok and state != "active"):
+            if dead:
                 broken.append(unit)
         result["restarted_units"] = restarted
         result["restart_failed_units"] = failed
@@ -1468,12 +2101,44 @@ class Agent:
         running["since"] = self.monotonic()
         running["result"] = limit_result(result)
         self.save()
-        outcome = self.host.run(["systemctl", "reboot"], 60)
+        outcome = self.host.services.reboot()
         if outcome.returncode != 0:
             running["phase"] = "executing"
             running["result"] = result
             return "reboot command failed: " + tail(outcome.output, 500)
         return None
+
+
+# ---------------------------------------------------------------- daemon (OpenRC)
+
+
+def run_daemon(spawn=subprocess.Popen, sleep=time.sleep):
+    """Start "run" as a child every few minutes, so that one failure cannot stop the service."""
+    stop = []
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, lambda *_: stop.append(True))
+
+    def pause(seconds):
+        while seconds > 0 and not stop:
+            sleep(1)
+            seconds -= 1
+
+    pause(DAEMON_START_DELAY)
+    command = [sys.executable, "-I", os.path.abspath(__file__), "run"]
+    while not stop:
+        try:
+            child = spawn(command, start_new_session=True)
+        except OSError as exc:
+            log("cannot start a run: %s" % exc)
+        else:
+            # Waited for even when stopping: it may be in the middle of a transaction.
+            try:
+                child.wait(DAEMON_RUN_LIMIT)
+            except subprocess.TimeoutExpired:
+                log("the run exceeded its time limit, terminating it")
+                child.terminate()
+                child.wait()
+        pause(DAEMON_INTERVAL + random.randrange(60))
 
 
 # ---------------------------------------------------------------- CLI
@@ -1496,6 +2161,7 @@ def build_parser():
     enroll = commands.add_parser("enroll", help="register this host (token is read from stdin)")
     enroll.add_argument("--force", action="store_true", help="replace an existing credential")
     commands.add_parser("run", help="one checkin/task cycle")
+    commands.add_parser("daemon", help="run periodically, for hosts without systemd timers")
     commands.add_parser("inventory", help="print the inventory as JSON without sending it")
     config = commands.add_parser("configure", help="write the config file")
     config.add_argument("--server-url")
@@ -1516,6 +2182,9 @@ def dispatch(args, paths):
         host = Host(paths, run_command, never)
         inventory = host.inventory()
         print(json.dumps({"facts": host.facts(), "inventory": inventory}, indent=2))
+        return
+    if args.command == "daemon":
+        run_daemon()
         return
     if args.command == "configure":
         configure(paths, args.server_url, args.ca_file, args.allow_reboot)
