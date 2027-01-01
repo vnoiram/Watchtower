@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic Watchtower host agent run
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

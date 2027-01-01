@@ -1,0 +1,15 @@
+[Unit]
+Description=Watchtower host agent
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/watchtower-agent/credential
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /opt/watchtower-agent/watchtower_agent.py run
+TimeoutStartSec=3h
+TimeoutStopSec=15min
+# Only the agent itself is signalled, so a running dpkg/rpm transaction is never cut off.
+KillMode=process
+# No ProtectSystem, PrivateTmp, NoNewPrivileges or similar: package maintainer scripts run
+# inside this unit and need the same access as an interactive root upgrade.
