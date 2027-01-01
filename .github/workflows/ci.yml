@@ -1,0 +1,185 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install -e ".[dev]"
+      - run: ruff check .
+      - run: ruff format --check .
+      # The runner's own shellcheck is older and differs from current releases.
+      - name: shellcheck
+        env:
+          SHELLCHECK_VERSION: "0.12.0"
+          SHELLCHECK_SHA256: 11b3672390576d2dc9d7172d52d51a90f917100b07e0f840a1a96bcc6bc9294e
+        run: |
+          curl -fsSL --proto '=https' --retry 3 -o "$RUNNER_TEMP/shellcheck.tar.gz" \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.gz"
+          echo "${SHELLCHECK_SHA256}  $RUNNER_TEMP/shellcheck.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/shellcheck.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" \
+            agent/install.sh agent/openrc/watchtower-agent worker/install-scanners.sh
+      - run: node --check frontend/main.js
+
+  test:
+    name: test (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: watchtower
+          POSTGRES_PASSWORD: watchtower
+          POSTGRES_DB: watchtower
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U watchtower"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql+psycopg://watchtower:watchtower@localhost:5432/watchtower
+      TEST_POSTGRES_URL: postgresql+psycopg://watchtower:watchtower@localhost:5432/watchtower
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e ".[dev]"
+      - name: Migrations up, down, up and in step with the models
+        run: |
+          alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head
+          alembic check
+      # The Windows agent tests run in the windows job, with pinned PowerShell modules.
+      - run: python -m pytest -rs --ignore=tests/test_windows_agent.py
+
+  agent-py38:
+    name: agent (Python 3.8)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.8"
+      # The agent needs only the standard library; the tower's dependencies are not installed.
+      - run: python -m pip install "pytest>=8.2,<8.4"
+      - run: python -m pytest -rs tests/test_agent*.py
+
+  gitleaks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download and verify gitleaks
+        run: |
+          curl -fsSL --proto '=https' --retry 3 -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+      - name: Scan the whole history
+        run: '"$RUNNER_TEMP/gitleaks" git --redact --no-banner --verbose .'
+
+  # powershell is Windows PowerShell 5.1, which the agent runs on; pwsh is PowerShell 7.
+  # Nothing here installs updates or restarts the runner.
+  windows:
+    name: windows (${{ matrix.shell }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    env:
+      PESTER_VERSION: "5.6.1"
+      ANALYZER_VERSION: "1.25.0"
+    # The Python step also starts from this shell: 5.1 breaks with the module path of 7.
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install -e ".[dev]"
+      - name: Install Pester and PSScriptAnalyzer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Install-Module Pester -RequiredVersion $env:PESTER_VERSION -Scope CurrentUser -Force -SkipPublisherCheck
+          Install-Module PSScriptAnalyzer -RequiredVersion $env:ANALYZER_VERSION -Scope CurrentUser -Force
+      - name: Pester and PSScriptAnalyzer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module Pester -RequiredVersion $env:PESTER_VERSION
+          Import-Module PSScriptAnalyzer -RequiredVersion $env:ANALYZER_VERSION
+          $config = New-PesterConfiguration
+          $config.Run.Path = 'tests/windows'
+          # Needs a running tower: the next step runs it.
+          $config.Run.ExcludePath = '*Contract.Tests.ps1'
+          $config.Run.PassThru = $true
+          $config.Output.Verbosity = 'Detailed'
+          $result = Invoke-Pester -Configuration $config
+          if ($result.Result -ne 'Passed' -or $result.PassedCount -eq 0 -or $result.SkippedCount -gt 0) { exit 1 }
+          # Tests of scripts that exit 1 leave that in $LASTEXITCODE, which the runner would pass on.
+          exit 0
+      - name: Contract with the real API
+        env:
+          WATCHTOWER_PWSH: ${{ matrix.shell }}
+          WATCHTOWER_PESTER_VERSION: ${{ env.PESTER_VERSION }}
+          WATCHTOWER_REQUIRE_PESTER: "1"
+        run: python -m pytest -rs tests/test_windows_agent.py -k real_tower
+      - name: verify.ps1, read-only checks
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The search needs the update service, which may be disabled in the runner image.
+          # Keep automatic updating off before allowing the service to start.
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+          if (-not (Test-Path $policy)) { $null = New-Item -Path $policy -Force }
+          Set-ItemProperty -Path $policy -Name NoAutoUpdate -Value 1 -Type DWord
+          Set-Service -Name wuauserv -StartupType Manual
+          # Without arguments only: -Apply would install updates.
+          ./agent/windows/verify.ps1

@@ -202,3 +202,5 @@ Maintenance windows are UTC only. Updates are not rolled back. Tasks are not sig
 python -m compileall api worker scripts tests
 python -m pytest
 ```
+
+CI (`.github/workflows/ci.yml`) also tests the Windows agent on Windows PowerShell 5.1 and PowerShell 7; it never installs updates or restarts anything.

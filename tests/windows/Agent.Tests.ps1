@@ -652,7 +652,7 @@ Describe 'updates waiting for a reboot' {
         # Offered again: the boot rolled it back.
         Invoke-Patch 't-2' '100'
         $global:Wt.Shutdowns | Should -Be 1
-        (Get-Sent '*/result')[-1].result.reboot_skipped | Should -Match 'a previous reboot did not clear'
+        @(Get-Sent '*/result')[-1].result.reboot_skipped | Should -Match 'a previous reboot did not clear'
 
         Invoke-Patch 't-3' '200'
         $global:Wt.Shutdowns | Should -Be 2
@@ -689,7 +689,7 @@ Describe 'updates waiting for a reboot' {
             $global:Wt.Shutdowns | Should -Be 1
             (Get-Disk).running.patch_error | Should -Be 'update installation failed (result code 4)'
             Complete-Reboot
-            $sent = (Get-Sent '*/result')[-1]
+            $sent = @(Get-Sent '*/result')[-1]
             $sent.status | Should -Be 'failed'
             $sent.error | Should -Be 'update installation failed (result code 4)'
             $sent.result.rebooted | Should -BeTrue
@@ -705,7 +705,7 @@ Describe 'updates waiting for a reboot' {
             Invoke-Tick
             $global:Wt.Shutdowns | Should -Be 1
             Complete-Reboot
-            $sent = (Get-Sent '*/result')[-1]
+            $sent = @(Get-Sent '*/result')[-1]
             $sent.status | Should -Be 'failed'
             $sent.error | Should -Be "$stage exploded"
             $sent.result.rebooted | Should -BeTrue
@@ -715,7 +715,7 @@ Describe 'updates waiting for a reboot' {
             Add-Task -Id 't-2' -Parameters @{ reboot = 'if_required' }
             Invoke-Tick
             $global:Wt.Shutdowns | Should -Be 0
-            (Get-Sent '*/result')[-1].error | Should -Be 'the Windows Update installer is busy'
+            @(Get-Sent '*/result')[-1].error | Should -Be 'the Windows Update installer is busy'
             (Get-Disk).pending_reboot_updates | Should -Be @('id-100/1')
         }
         It 'never reboots when another installation started meanwhile, or that cannot be told' -ForEach @(@{ state = 'busy' }, @{ state = 'unknown' }) {
@@ -731,7 +731,7 @@ Describe 'updates waiting for a reboot' {
             Add-Task -Id 't-2' -Parameters @{ reboot = 'if_required' }
             Invoke-Tick
             $global:Wt.Shutdowns | Should -Be 0
-            (Get-Sent '*/result')[-1].error | Should -Be 'download exploded'
+            @(Get-Sent '*/result')[-1].error | Should -Be 'download exploded'
         }
     }
     It 'fails at once when the search throws and nothing is waiting' {
