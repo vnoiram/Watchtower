@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, select
@@ -14,6 +15,7 @@ from worker.fleet import run_forever
 UTC = timezone.utc
 # Monday 02:00 UTC, the start of the policy window.
 START = datetime(2026, 3, 2, 2, tzinfo=UTC)
+TIMEOUT = Settings(_env_file=None).fleet_task_timeout_minutes
 
 
 def minutes(value):
@@ -335,9 +337,9 @@ def test_timeout_after_window_closed_still_halts(db):
     tick(db, minutes(170), online=[host])
     task = tasks(db)[0]
     task.status, task.dispatched_at = "dispatched", minutes(171)
-    tick(db, minutes(171 + 179), online=[host])
+    tick(db, minutes(171 + TIMEOUT - 1), online=[host])
     assert tasks(db)[0].status == "dispatched"
-    tick(db, minutes(171 + 180))
+    tick(db, minutes(171 + TIMEOUT))
     assert (tasks(db)[0].status, tasks(db)[0].error) == ("failed", "no result")
     assert policy.halted_at is not None
 
@@ -441,7 +443,7 @@ def test_breaker_counts_a_timeout_that_lands_in_the_next_window(db):
     tick(db, minutes(1430), online=[host])
     task = tasks(db)[0]
     task.status, task.dispatched_at = "dispatched", minutes(1431)
-    tick(db, minutes(1431 + 180), online=[host])
+    tick(db, minutes(1431 + TIMEOUT), online=[host])
     assert tasks(db)[0].status == "failed"
     assert policy.halted_at is not None
 
@@ -531,3 +533,11 @@ def test_many_stale_inventories_are_summarised(db):
     tick(db, minutes(25 * 60), online=hosts)
     (notification,) = notifications_of(db, "fleet_inventory_stale")
     assert "4" in notification.subject and "d" in notification.body
+
+
+def test_default_timeout_outlasts_an_agent_run():
+    root = Path(__file__).resolve().parents[1]
+    unit = (root / "agent/systemd/watchtower-agent.service").read_text()
+    assert "TimeoutStartSec=3h" in unit
+    # Cut off after three hours, the agent reports at its next five-minute check-in.
+    assert TIMEOUT > 180 + 5

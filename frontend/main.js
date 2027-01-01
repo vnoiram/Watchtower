@@ -3423,6 +3423,12 @@ function fleetTime(value) {
   return value ? formatDateTime(value) : "-";
 }
 
+// A successful task can still need attention: the agent may have held back a reboot.
+function fleetTaskNote(task) {
+  const skipped = task.result?.reboot_skipped;
+  return [task.error, skipped && `reboot skipped: ${skipped}`].filter(Boolean).join("; ") || "-";
+}
+
 function fleetWindow(policy) {
   const start = policy.window_start_minute;
   const clock = `${String(Math.floor(start / 60)).padStart(2, "0")}:${String(start % 60).padStart(2, "0")}`;
@@ -3494,7 +3500,7 @@ async function loadFleet() {
         task.task_type,
         task.status,
         fleetTime(task.created_at),
-        task.error || "-",
+        fleetTaskNote(task),
       ]),
       "No tasks",
     );

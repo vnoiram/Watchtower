@@ -324,7 +324,8 @@ def test_result_for_queued_or_timed_out_task_conflicts(env):
     assert env.result(agent, task_id).status_code == 409
     env.checkin(agent)
     with env.sessions() as db:
-        fleet.run_tick(db, now_utc() + timedelta(minutes=181), env.settings)
+        timeout = timedelta(minutes=env.settings.fleet_task_timeout_minutes + 1)
+        fleet.run_tick(db, now_utc() + timeout, env.settings)
     assert env.result(agent, task_id).status_code == 409
     assert env.result(agent, task_id, status="failed").status_code == 200
     assert env.all(HostTask)[0].error == "no result"
