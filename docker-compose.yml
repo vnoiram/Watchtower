@@ -110,6 +110,27 @@ services:
     mem_limit: "1g"
     cpus: "1"
 
+  intel:
+    build:
+      context: .
+      dockerfile: worker/Dockerfile
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: python -m worker.intel
+    volumes:
+      - .:/app
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: "1g"
+    cpus: "1"
+
   frontend:
     build:
       context: .

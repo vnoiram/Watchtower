@@ -125,6 +125,13 @@ def update_patch_policy(
     elif changed - {"name"}:
         # Queued tasks carry the old terms; the next tick plans them again.
         reason = fleet.CANCEL_POLICY_UPDATED
+    # The start time is kept, so this cannot be used to open urgent windows back to back.
+    if (
+        changes.get("enabled") is False
+        or "host_group" in changed
+        or policy.kev_action != fleet.KEV_APPLY
+    ):
+        policy.urgent_until = None
     if reason:
         fleet.cancel_tasks(db, now=models.now_utc(), reason=reason, policy_id=policy.id)
     _audit(db, principal, "patch_policy.update", policy, changes=sorted(changes))

@@ -108,7 +108,7 @@ Safe defaults:
 
 ### Enabling it
 
-1. Set a strong `API_TOKEN` (or `API_TOKENS`) in `.env`, run `docker compose run --rm api alembic upgrade head`, and start the stack, including the `fleet` service.
+1. Set a strong `API_TOKEN` (or `API_TOKENS`) in `.env`, run `docker compose run --rm api alembic upgrade head`, and start the stack, including the `fleet` and `intel` services.
 2. For remote hosts, put a TLS reverse proxy in front of the API: compose binds it to loopback, and agents require HTTPS for anything but loopback. Expose only `/v1/agent/` to the host network; keep the rest of the API (management) reachable from administrator machines only.
 3. Create a single-use enrollment token (shown only once):
 
@@ -154,6 +154,25 @@ Ring 0 is patched first; a higher ring follows only after every lower-ring host 
 - The failure limit counts tasks that failed in the last 24 hours (since the last resume).
 - Changing a policy (other than its name) cancels its queued tasks; they are planned again under the new terms.
 - Notifications (Slack/Discord) are sent for failed tasks, offline hosts, hosts without an inventory for 24 hours (they are not patched) and halted policies.
+
+### Actively exploited vulnerabilities
+
+The `intel` service downloads CISA's Known Exploited Vulnerabilities (KEV) catalogue and the data that says which versions fix them: OSV for Debian, Ubuntu and Alpine, the Arch security tracker, and Microsoft's monthly releases for Windows. dnf and zypper hosts report the CVE ids of their updates themselves. Only CVE ids and release months are sent out; host names and package lists never are.
+
+A host is **exposed** when an update it has not yet applied fixes a KEV entry. The dashboard and `GET /v1/hosts/{id}` list them (`GET /v1/hosts?kev=true` filters), and each new one raises a critical notification.
+
+- A policy's `kev_action` is `notify` by default. With `apply`, an exposed, online host opens an urgent window of `window_duration_minutes` immediately, outside the schedule, at most once in 24 hours. Only exposed hosts are patched in it. A host whose last successful patch run left the exposure in place, with no reboot pending (the fix is in a repository that `scope` leaves out, say), is not patched urgently again until a new CVE appears on it; regular windows still cover it. `scope`, `restart_services` and `reboot` still apply, so with `reboot=if_required` a reboot can happen at any time of day. Rings, concurrency, the failure limit and `FLEET_ACTIONS_ENABLED` apply as usual.
+- `KEV_SYNC_ENABLED` (default `true`) and `KEV_SYNC_INTERVAL_SECONDS` (default 21600, at least 3600) control the downloads. The first run works through the catalogue in batches of 300 lookups, which takes a few hours; until then the lists are incomplete. The dashboard warns when a feed has not worked for 48 hours, and shows the KEV data as off when the downloads are disabled; exposures then rest on whatever was downloaded before.
+- Upgrading: run `alembic upgrade head`, start the `intel` service, and reinstall the Linux agents (`agent/install.sh`), which now report source packages and CVE ids. Older agents are only matched where the package name equals the source package name.
+
+Not detected, so a count of zero is not proof of safety:
+
+- vulnerabilities without a pending update: unfixed ones, and ones already installed but not yet active (see "reboot required");
+- derivative distributions (Raspbian, Linux Mint, Manjaro and the like) on apt, apk and pacman;
+- software not installed from the distribution's packages, and Windows products other than Windows itself (Office, Exchange, .NET, ...);
+- Windows fixes released more than 13 months before the tower first read them;
+- dnf updates whose advisory names no CVE;
+- Ubuntu FIPS and realtime package streams.
 
 ### Windows hosts
 

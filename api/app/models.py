@@ -1,11 +1,12 @@
 import enum
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
 from sqlalchemy import (
     JSON,
     Boolean,
+    Date,
     DateTime,
     Enum,
     Float,
@@ -473,6 +474,9 @@ class Host(Base):
     inventory: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     offline_alerted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     inventory_alerted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    kev_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # Exposures reflect the inventory and advisory data up to this time.
+    exposures_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=now_utc, onupdate=now_utc
@@ -515,6 +519,9 @@ class PatchPolicy(Base):
     halted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     halt_reason: Mapped[str | None] = mapped_column(Text)
     resumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    kev_action: Mapped[str] = mapped_column(String(20), default="notify", server_default="notify")
+    urgent_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    urgent_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=now_utc, onupdate=now_utc
@@ -553,3 +560,56 @@ class HostTask(Base):
             sqlite_where=text("status IN ('queued', 'dispatched')"),
         ),
     )
+
+
+class KevEntry(Base):
+    __tablename__ = "kev_entries"
+
+    cve: Mapped[str] = mapped_column(String(32), primary_key=True)
+    vendor: Mapped[str] = mapped_column(String(255))
+    product: Mapped[str] = mapped_column(String(255))
+    name: Mapped[str] = mapped_column(String(500))
+    date_added: Mapped[date] = mapped_column(Date)
+    due_date: Mapped[date | None] = mapped_column(Date)
+    ransomware: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
+class AdvisoryFix(Base):
+    __tablename__ = "advisory_fixes"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    cve: Mapped[str] = mapped_column(String(32), index=True)
+    platform: Mapped[str] = mapped_column(String(64))
+    package: Mapped[str] = mapped_column(String(255))
+    fixed_version: Mapped[str] = mapped_column(String(255))
+
+    __table_args__ = (
+        UniqueConstraint("cve", "platform", "package", "fixed_version"),
+        Index("ix_advisory_fixes_platform_package", "platform", "package"),
+    )
+
+
+class IntelFetch(Base):
+    __tablename__ = "intel_fetches"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    source: Mapped[str] = mapped_column(String(50))
+    key: Mapped[str] = mapped_column(String(100))
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[int] = mapped_column(Integer)
+
+    __table_args__ = (UniqueConstraint("source", "key"),)
+
+
+class HostExposure(Base):
+    __tablename__ = "host_exposures"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    host_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("hosts.id"))
+    cve: Mapped[str] = mapped_column(String(32))
+    package: Mapped[str] = mapped_column(String(255))
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (UniqueConstraint("host_id", "cve"),)

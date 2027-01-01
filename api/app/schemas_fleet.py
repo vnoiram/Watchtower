@@ -1,6 +1,7 @@
 import json
 import math
-from datetime import datetime
+import re
+from datetime import date, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
@@ -13,6 +14,7 @@ from pydantic import (
     StrictInt,
     StringConstraints,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -21,6 +23,8 @@ from api.app.services.fleet import aware
 MAX_RESULT_BYTES = 256 * 1024
 MAX_ERROR_CHARS = 8192
 MAX_JSON_DEPTH = 32
+MAX_UPDATE_CVES = 2000
+CVE_RE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,19}")
 
 UtcDatetime = Annotated[datetime, AfterValidator(aware)]
 Name = Annotated[
@@ -79,6 +83,27 @@ class PackageUpdate(AgentModel):
     current: str | None = Field(default=None, max_length=256)
     candidate: str | None = Field(default=None, max_length=256)
     security: bool = False
+    # Used to tell which updates fix exploited vulnerabilities; older agents send none.
+    source: str | None = Field(default=None, max_length=256)
+    source_current: str | None = Field(default=None, max_length=256)
+    source_candidate: str | None = Field(default=None, max_length=256)
+    cves: list[str] = Field(default_factory=list)
+
+    @field_validator("cves", mode="before")
+    @classmethod
+    def only_cve_ids(cls, value: Any) -> list[str]:
+        if not isinstance(value, list):
+            return []
+        valid = (item for item in value if isinstance(item, str) and CVE_RE.fullmatch(item))
+        return list(dict.fromkeys(valid))[:MAX_UPDATE_CVES]
+
+    @model_serializer(mode="wrap")
+    def without_absent_details(self, handler):
+        data = handler(self)
+        for key in ("source", "source_current", "source_candidate", "cves"):
+            if not data[key]:
+                del data[key]
+        return data
 
 
 UnitName = Annotated[str, StringConstraints(max_length=256)]
@@ -226,11 +251,29 @@ class HostOut(BaseModel):
     reboot_required: bool
     created_at: UtcDatetime
     offline: bool = False
+    kev_count: int
+
+
+class ExposureOut(BaseModel):
+    cve: str
+    package: str
+    first_seen_at: UtcDatetime
+    name: str
+    due_date: date | None
+    ransomware: bool
 
 
 class HostDetailOut(HostOut):
     boot_id: str | None
     inventory: dict[str, Any]
+    exposures: list[ExposureOut] = Field(default_factory=list)
+
+
+class IntelStatusOut(BaseModel):
+    last_synced_at: UtcDatetime | None
+    kev_entries: int
+    kev_sync_enabled: bool
+    stale: bool
 
 
 class HostSummaryOut(BaseModel):
@@ -245,6 +288,9 @@ class HostSummaryOut(BaseModel):
     failed_tasks_24h: int
     halted_policies: int
     actions_enabled: bool
+    with_kev: int
+    kev_sync_enabled: bool
+    kev_data_stale: bool
 
 
 class HostTaskOut(BaseModel):
@@ -269,6 +315,7 @@ class HostTaskOut(BaseModel):
 WindowDay = Annotated[StrictInt, Field(ge=0, le=6)]
 Scope = Literal["security", "all"]
 RebootMode = Literal["never", "if_required"]
+KevAction = Literal["notify", "apply"]
 StartMinute = Annotated[StrictInt, Field(ge=0, le=1439)]
 Duration = Annotated[StrictInt, Field(ge=30, le=1440)]
 Limit = Annotated[StrictInt, Field(ge=1, le=100)]
@@ -295,6 +342,7 @@ class PatchPolicyCreate(StrictModel):
     max_concurrent: Limit = 1
     max_failures: Limit = 1
     soak_minutes: Soak = 30
+    kev_action: KevAction = "notify"
 
     @model_validator(mode="after")
     def soak_fits_window(self) -> "PatchPolicyCreate":
@@ -316,6 +364,7 @@ class PatchPolicyUpdate(PatchModel):
     max_concurrent: Limit | None = None
     max_failures: Limit | None = None
     soak_minutes: Soak | None = None
+    kev_action: KevAction | None = None
 
 
 class RunNowRequest(StrictModel):
@@ -343,5 +392,8 @@ class PatchPolicyOut(BaseModel):
     halted_at: UtcDatetime | None
     halt_reason: str | None
     resumed_at: UtcDatetime | None
+    kev_action: str
+    urgent_started_at: UtcDatetime | None
+    urgent_until: UtcDatetime | None
     created_at: UtcDatetime
     updated_at: UtcDatetime

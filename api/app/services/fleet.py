@@ -7,19 +7,22 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from api.app.config import Settings
 from api.app.models import (
     Host,
+    HostExposure,
     HostTask,
     JobType,
+    KevEntry,
     Notification,
     PatchPolicy,
     Severity,
 )
+from api.app.services import exposure
 from api.app.services.audit import audit
 from api.app.services.jobs import enqueue_job
 from api.app.services.notifications import notification_targets
@@ -41,6 +44,11 @@ BREAKER_LOOKBACK = timedelta(hours=24)
 ALERT_SUMMARY_THRESHOLD = 4
 ALERT_SUMMARY_NAMES = 10
 NOTIFICATION_KIND_PREFIX = "fleet_"
+EXPOSURE_BATCH = 50
+EXPOSURE_ALERT_CVES = 10
+KEV_APPLY = "apply"
+# An exposure that patching cannot clear must not open one window after another.
+URGENT_INTERVAL = timedelta(hours=24)
 
 # Cancellations made by the tower itself: the task never ran, so the host stays eligible.
 CANCEL_POLICY_HALTED = "policy halted"
@@ -340,6 +348,105 @@ def alert_stale_inventories(db: Session, now: datetime, settings: Settings) -> N
     )
 
 
+def refresh_exposures(db: Session, now: datetime, settings: Settings) -> None:
+    """Recompute hosts whose inventory or advisory data is newer than their exposures."""
+    changed = exposure.data_changed_at(db)
+    changed = aware(changed) if changed else None
+    outdated = [Host.exposures_at.is_(None), Host.inventory_at > Host.exposures_at]
+    if changed:
+        outdated.append(Host.exposures_at < changed)
+    host_ids = db.scalars(
+        select(Host.id)
+        .where(Host.status == HOST_ACTIVE, Host.inventory_at.is_not(None), or_(*outdated))
+        .order_by(Host.exposures_at.asc().nulls_first(), Host.id)
+        .limit(EXPOSURE_BATCH)
+    ).all()
+    kev = exposure.kev_ids(db) if host_ids else set()
+    db.commit()
+    for host_id in host_ids:
+        watermark = None
+        try:
+            host = db.scalar(
+                select(Host)
+                .where(Host.id == host_id, Host.status == HOST_ACTIVE)
+                .with_for_update(skip_locked=True)
+                .execution_options(populate_existing=True)
+            )
+            if host is None or host.inventory_at is None:
+                db.commit()
+                continue
+            inventory_at = aware(host.inventory_at)
+            watermark = max(inventory_at, changed or inventory_at)
+            exposure.refresh_host(db, host, now, kev)
+            host.exposures_at = watermark
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("exposure check failed for host %s", host_id)
+            if watermark:
+                # Retried when something changes, so that it cannot crowd out other hosts.
+                db.execute(update(Host).where(Host.id == host_id).values(exposures_at=watermark))
+                db.commit()
+
+
+def alert_exposures(db: Session, now: datetime, settings: Settings) -> None:
+    rows = db.execute(
+        select(HostExposure, Host, KevEntry.ransomware)
+        .join(Host, Host.id == HostExposure.host_id)
+        .join(KevEntry, KevEntry.cve == HostExposure.cve)
+        .where(HostExposure.notified_at.is_(None), Host.status == HOST_ACTIVE)
+        .order_by(Host.hostname, Host.id, HostExposure.cve)
+        .with_for_update(skip_locked=True, of=HostExposure)
+        .execution_options(populate_existing=True)
+    ).all()
+    if not rows:
+        return
+    by_host: dict[UUID, list] = {}
+    for row in rows:
+        row[0].notified_at = now
+        by_host.setdefault(row[1].id, []).append(row)
+
+    def describe(found: list) -> str:
+        # The ransomware warning comes first: the end of a long body is cut off.
+        warning = "Ransomware campaigns use some of them. " if any(r[2] for r in found) else ""
+        cves = sorted({f"{r[0].cve} ({r[0].package[:60]})" for r in found})
+        rest = len(cves) - EXPOSURE_ALERT_CVES
+        more = f" and {rest} more" if rest > 0 else ""
+        return warning + ", ".join(cves[:EXPOSURE_ALERT_CVES]) + more
+
+    def send(subject: str, body: str, metadata: dict[str, str]) -> None:
+        notify(
+            db,
+            settings,
+            kind="fleet_kev_exposure",
+            severity=Severity.critical,
+            subject=subject,
+            body=body,
+            metadata=metadata,
+        )
+
+    if len(by_host) < ALERT_SUMMARY_THRESHOLD:
+        for host_id, found in by_host.items():
+            host = found[0][1]
+            send(
+                f"Exploited vulnerability unpatched: {host.hostname}",
+                f"{host.hostname} (group {host.host_group}) has pending updates for actively "
+                f"exploited vulnerabilities. {describe(found)}",
+                {"host_id": str(host_id)},
+            )
+        return
+    names = ", ".join(
+        found[0][1].hostname[:60] for found in list(by_host.values())[:ALERT_SUMMARY_NAMES]
+    )
+    rest = len(by_host) - ALERT_SUMMARY_NAMES
+    send(
+        f"Exploited vulnerabilities unpatched: {len(by_host)} hosts",
+        f"{len(by_host)} hosts have pending updates for actively exploited vulnerabilities: "
+        f"{names}{f' and {rest} more' if rest > 0 else ''}. {describe(list(rows))}",
+        {"host_count": str(len(by_host))},
+    )
+
+
 def _halt_if_tripped(db: Session, settings: Settings, policy: PatchPolicy, now: datetime) -> bool:
     # Independent of windows: a host that never returns from a reboot times out long after the
     # window it was patched in, possibly after the next one has started.
@@ -358,6 +465,7 @@ def _halt_if_tripped(db: Session, settings: Settings, policy: PatchPolicy, now: 
     if failures < policy.max_failures:
         return False
     policy.halted_at = now
+    policy.urgent_until = None
     policy.halt_reason = f"{failures} failed task(s) reached the limit of {policy.max_failures}"
     cancel_tasks(db, now=now, reason=CANCEL_POLICY_HALTED, policy_id=policy.id)
     audit(db, "fleet", "system", "patch_policy.halt", "patch_policy", str(policy.id))
@@ -381,6 +489,8 @@ def _gate_open(
     busy: set[UUID],
     now: datetime,
     settings: Settings,
+    urgent: bool,
+    settled: set[UUID],
 ) -> bool:
     """Whether this host allows higher rings to be patched."""
     if not is_online(host, now, settings) or host.id in busy:
@@ -395,7 +505,106 @@ def _gate_open(
     if succeeded:
         return max(succeeded) + timedelta(minutes=policy.soak_minutes) <= now
     # Without a recent inventory "nothing to do" cannot be established.
-    return inventory_fresh(host, now) and not has_work(host, policy)
+    if not inventory_fresh(host, now):
+        return False
+    if urgent:
+        return exposures_current(host) and (host.kev_count == 0 or host.id in settled)
+    return not has_work(host, policy)
+
+
+def exposures_current(host: Host) -> bool:
+    return host.exposures_at is not None and aware(host.exposures_at) >= aware(host.inventory_at)
+
+
+def _urgent_hosts(
+    db: Session, settings: Settings, policy: PatchPolicy, now: datetime
+) -> tuple[set[UUID], set[UUID]]:
+    """Hosts for urgent patching to target, and exposed hosts on which it has nothing left to do.
+
+    Only columns are read: this runs on every tick, and inventories are large.
+    """
+    exposed = (
+        Host.host_group == policy.host_group,
+        Host.status == HOST_ACTIVE,
+        Host.kev_count > 0,
+    )
+    rows = db.execute(
+        select(
+            Host.id,
+            Host.last_seen_at,
+            Host.inventory_at,
+            Host.exposures_at,
+            Host.reboot_required,
+        ).where(*exposed)
+    ).all()
+    if not rows:
+        return set(), set()
+    settled = _patched_since_newest_exposure(db, policy, [row.id for row in rows])
+    # A pending reboot may be all that keeps the fix from taking effect.
+    settled -= {row.id for row in rows if row.reboot_required}
+    targets = {
+        row.id
+        for row in rows
+        if row.id not in settled
+        and is_online(row, now, settings)
+        and inventory_fresh(row, now)
+        and exposures_current(row)
+    }
+    return targets, settled
+
+
+def _patched_since_newest_exposure(
+    db: Session, policy: PatchPolicy, host_ids: list[UUID]
+) -> set[UUID]:
+    """Hosts where patching succeeded and could not clear what is still exposed."""
+    newest = (
+        select(HostExposure.host_id, func.max(HostExposure.first_seen_at).label("seen"))
+        .where(HostExposure.host_id.in_(host_ids))
+        .group_by(HostExposure.host_id)
+        .subquery()
+    )
+    runs = db.execute(
+        select(HostTask.host_id, HostTask.parameters)
+        .join(newest, newest.c.host_id == HostTask.host_id)
+        .where(
+            HostTask.task_type == "apply_patches",
+            HostTask.status == TASK_SUCCEEDED,
+            HostTask.completed_at >= newest.c.seen,
+        )
+    )
+    # A security-only run says nothing about what a policy that installs everything can clear.
+    return {
+        host_id
+        for host_id, parameters in runs
+        if policy.scope == "security" or parameters.get("scope") == "all"
+    }
+
+
+def _urgent_window(
+    db: Session, settings: Settings, policy: PatchPolicy, exposed: int, now: datetime
+) -> Window | None:
+    """The open urgent window, opening one if the last one started long enough ago."""
+    if policy.urgent_started_at:
+        started = aware(policy.urgent_started_at)
+        if policy.urgent_until and started <= now < aware(policy.urgent_until):
+            return Window(started, aware(policy.urgent_until))
+        if now - started < URGENT_INTERVAL:
+            return None
+    window = Window(now, now + timedelta(minutes=policy.window_duration_minutes))
+    policy.urgent_started_at, policy.urgent_until = window.start, window.end
+    audit(db, "fleet", "system", "patch_policy.urgent", "patch_policy", str(policy.id))
+    notify(
+        db,
+        settings,
+        kind="fleet_policy_urgent",
+        severity=Severity.high,
+        subject=f"Urgent patching started: {policy.name}",
+        body=f"Policy {policy.name} (group {policy.host_group}) opened a window of "
+        f"{policy.window_duration_minutes} minutes: {exposed} host(s) have pending updates "
+        "for actively exploited vulnerabilities.",
+        metadata={"policy_id": str(policy.id)},
+    )
+    return window
 
 
 def plan_policy(db: Session, policy_id: UUID, now: datetime, settings: Settings) -> int:
@@ -419,17 +628,26 @@ def plan_policy(db: Session, policy_id: UUID, now: datetime, settings: Settings)
         override_started_at=policy.override_started_at,
         override_until=policy.override_until,
     )
+    # Run-now and regular windows come first: they cover every host with work.
+    urgent = window is None
+    targets: set[UUID] = set()
+    settled: set[UUID] = set()
+    if urgent:
+        if policy.kev_action != KEV_APPLY:
+            return 0
+        targets, settled = _urgent_hosts(db, settings, policy, now)
+        if not targets:
+            return 0
+        window = _urgent_window(db, settings, policy, len(targets), now)
     if window is None:
         return 0
-
     hosts = db.scalars(
         select(Host)
         .where(Host.host_group == policy.host_group, Host.status == HOST_ACTIVE)
         .order_by(Host.ring, Host.hostname, Host.id)
         .execution_options(populate_existing=True)
     ).all()
-    if not hosts:
-        return 0
+
     host_ids = [host.id for host in hosts]
     busy = set(
         db.scalars(
@@ -460,6 +678,8 @@ def plan_policy(db: Session, policy_id: UUID, now: datetime, settings: Settings)
                 busy=busy,
                 now=now,
                 settings=settings,
+                urgent=urgent,
+                settled=settled,
             )
         ),
         default=None,
@@ -476,7 +696,7 @@ def plan_policy(db: Session, policy_id: UUID, now: datetime, settings: Settings)
             or host.id in window_tasks
             or not is_online(host, now, settings)
             or not inventory_fresh(host, now)
-            or not has_work(host, policy)
+            or not (host.id in targets if urgent else has_work(host, policy))
         ):
             continue
         if _create_policy_task(db, policy, host.id, window, now):
@@ -536,7 +756,13 @@ def _create_policy_task(
 def run_tick(db: Session, now: datetime, settings: Settings) -> None:
     """One fleet cycle. Each step commits on its own so that one failure does not stop others."""
     now = aware(now)
-    for step in (expire_tasks, alert_offline_hosts, alert_stale_inventories):
+    for step in (
+        expire_tasks,
+        alert_offline_hosts,
+        alert_stale_inventories,
+        refresh_exposures,
+        alert_exposures,
+    ):
         try:
             step(db, now, settings)
             db.commit()

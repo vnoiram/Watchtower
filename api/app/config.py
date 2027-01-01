@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     fleet_task_timeout_minutes: int = Field(default=210, ge=1)
     fleet_offline_after_minutes: int = Field(default=20, ge=1)
     fleet_tick_seconds: int = Field(default=60, ge=1)
+    kev_sync_enabled: bool = True
+    kev_sync_interval_seconds: int = Field(default=21600, ge=3600)
 
     @field_validator("scan_scheduler_limit", mode="before")
     @classmethod
