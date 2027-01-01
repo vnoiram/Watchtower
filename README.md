@@ -163,6 +163,7 @@ A host is **exposed** when an update it has not yet applied fixes a KEV entry. T
 
 - A policy's `kev_action` is `notify` by default. With `apply`, an exposed, online host opens an urgent window of `window_duration_minutes` immediately, outside the schedule, at most once in 24 hours. Only exposed hosts are patched in it. A host whose last successful patch run left the exposure in place, with no reboot pending (the fix is in a repository that `scope` leaves out, say), is not patched urgently again until a new CVE appears on it; regular windows still cover it. `scope`, `restart_services` and `reboot` still apply, so with `reboot=if_required` a reboot can happen at any time of day. Rings, concurrency, the failure limit and `FLEET_ACTIONS_ENABLED` apply as usual.
 - `KEV_SYNC_ENABLED` (default `true`) and `KEV_SYNC_INTERVAL_SECONDS` (default 21600, at least 3600) control the downloads. The first run works through the catalogue in batches of 300 lookups, which takes a few hours; until then the lists are incomplete. The dashboard warns when a feed has not worked for 48 hours, and shows the KEV data as off when the downloads are disabled; exposures then rest on whatever was downloaded before.
+- Hosts that require operator grants run urgent tasks only if a rule with `"windows": null` permits them (with `reboot` too when the policy may reboot). Without one the tasks fail and the failure limit halts the policy.
 - Upgrading: run `alembic upgrade head`, start the `intel` service, and reinstall the Linux agents (`agent/install.sh`), which now report source packages and CVE ids. Older agents are only matched where the package name equals the source package name.
 
 Not detected, so a count of zero is not proof of safety:
@@ -192,9 +193,75 @@ Set-ExecutionPolicy -Scope Process Bypass
 - Virtual machines cloned without `sysprep` share one machine id: enrolling the second one is refused (409).
 - Before relying on it, run `agent\windows\verify.ps1` in a disposable virtual machine (read-only by default, `-Apply [-Reboot]` installs updates, then `-Resume`). Windows Sandbox is not suitable.
 
+### Signed operator grants
+
+Whoever controls the tower controls when its hosts are patched and rebooted. A grant limits that: you sign, on a machine the tower cannot reach, what the hosts of a group may do and when, and a host with your public key pinned refuses everything else. Hosts without a pinned key behave as before.
+
+**Upgrade order: the tower first** (`alembic upgrade head`, then restart `api` and `fleet`), then reinstall the agents, then pin the key. An agent that requires grants refuses every change ordered by a tower too old to send them, and an older agent ignores grants altogether. The Grant column of the dashboard shows which hosts enforce them.
+
+1. On the offline machine (Linux or another POSIX system with Python 3.8+ and `openssl`, and a copy of `scripts/operator_sign.py` and `agent/watchtower_agent.py` in the same layout), create the key once. `openssl` asks for a passphrase. Keep `operator.pem` off the tower and out of any repository.
+2. Write the rules and sign them:
+
+```json
+[
+  {"actions": ["apply_patches", "restart_services"], "scope": "security", "windows": null},
+  {"actions": ["apply_patches", "restart_services", "reboot"], "scope": "all",
+   "windows": [{"days": [5], "start_minute": 120, "duration_minutes": 180}]}
+]
+```
+
+```bash
+python3 scripts/operator_sign.py keygen --private operator.pem --public operator-key.json
+python3 scripts/operator_sign.py grant --private operator.pem --rules rules.json \
+  --group web --days 180 --out grant.json
+python3 scripts/operator_sign.py show --public operator-key.json grant.json
+```
+
+- `actions`: `apply_patches`, `restart_services`, `reboot`. `scope`: `security` or `all`; a full upgrade needs an open rule with `apply_patches` and `all`.
+- `windows`: `null` for always, otherwise up to 20 windows in **UTC**. `days` are 0 (Monday) to 6 (Sunday) and name the day on which a window starts; it may run past midnight.
+- Rules add up: an action is allowed while any rule that names it is open. Up to 20 rules and 50 `--group` options; `--days` is at most 400.
+- On Arch, openSUSE Tumbleweed and Alpine a `security` upgrade is a full upgrade (see above), so a `security` rule permits exactly that there.
+
+3. Bring `operator-key.json` to each host by a channel you trust (not through the tower), and pin it together with the group that grants must name, which should be the host's group on the tower (on a new host, add `--server-url` / `-ServerUrl` as usual):
+
+   ```bash
+   sudo agent/install.sh --operator-key operator-key.json --grant-group web
+   ```
+
+   ```powershell
+   .\install.ps1 -OperatorKey .\operator-key.json -GrantGroup web
+   ```
+
+   On an installed host the other settings are kept. To stop requiring grants, remove `operator_keys` and `grant_group` from the agent's `config.json`. An invalid key or a missing group stops the agent with an error.
+
+4. Upload the grant (admin token). `GET /v1/operator-grants` lists them.
+
+```bash
+curl -sS -X POST https://tower.example.com/v1/operator-grants \
+  -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
+  --data-binary @grant.json
+```
+
+The tower checks only the structure, **not the signature**: an accepted upload can still be refused by every host, so look at the task results. The newest grant of a host's group is sent with each task. The tower notifies once when that grant expires within 14 days and a host of the group requires it; renew by signing and uploading a new one.
+
+Before each update, service restart and reboot the agent checks that the grant is still valid and that a rule is open now. A task that is not permitted fails with `no valid operator grant: ...` and counts towards the policy's failure limit, so keep policy windows (and `run-now`) inside the signed ones. When a window closes during a long upgrade, the upgrade finishes but the restart or reboot is skipped and noted in the task result. Refreshing the inventory needs no grant.
+
+**Rotation**: list the old and the new modulus in one key file (`{"operator_keys": ["...", "..."]}`, at most 5), pin it on every host, sign and upload with the new key, then pin a file with the new key alone. A lost or stolen key can only be removed on the hosts.
+
+**Revocation**: sign a grant with the rules `[]` and upload it. A host learns of it only when it receives it with a task (queue a `restart_services` task to deliver it; the task fails, which is the confirmation). From then on it refuses every older grant. A tower that has been taken over can simply withhold the revocation, and then only the expiry date of the old grant, or removing the key from the host, ends it. Sign for no longer than you can accept.
+
+What this protects against: a compromised tower or stolen admin token can no longer patch, restart or reboot outside what you signed. What it does not protect against:
+
+- anything inside the signed rules, such as choosing the moment within a window or repeating a task;
+- a tower that withholds tasks or grants, or reads what hosts report;
+- a host that has not seen a newer grant being given an older one that is still valid;
+- the contents of the package repositories, root on the host, or a compromised signing machine or key.
+
+Accepted limits: a host remembers the newest grant it has seen in its state file, so after that file is lost or the agent is uninstalled, an older grant that has not expired is accepted again. The host's clock is trusted (a grant dated more than a day ahead is refused).
+
 ### Limits
 
-Maintenance windows are UTC only. Updates are not rolled back. Tasks are not signed, so their integrity rests on TLS and the tower database. Later rings may receive newer package versions than the canary tested. The agent does not update itself.
+Maintenance windows are UTC only. Updates are not rolled back. Tasks are not signed, so their integrity rests on TLS and the tower database; signed operator grants bound what a task can do. Later rings may receive newer package versions than the canary tested. The agent does not update itself.
 
 ## Local Checks
 

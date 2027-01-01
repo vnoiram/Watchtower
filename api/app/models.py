@@ -466,6 +466,7 @@ class Host(Base):
     arch: Mapped[str | None] = mapped_column(String(100))
     agent_version: Mapped[str | None] = mapped_column(String(100))
     boot_id: Mapped[str | None] = mapped_column(String(100))
+    grant_group: Mapped[str | None] = mapped_column(String(100))
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     inventory_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     pending_updates: Mapped[int] = mapped_column(Integer, default=0)
@@ -560,6 +561,24 @@ class HostTask(Base):
             sqlite_where=text("status IN ('queued', 'dispatched')"),
         ),
     )
+
+
+class OperatorGrant(Base):
+    """A grant signed offline by an operator, one row per group it names."""
+
+    __tablename__ = "operator_grants"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    host_group: Mapped[str] = mapped_column(String(100))
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    payload: Mapped[str] = mapped_column(Text)
+    signature: Mapped[str] = mapped_column(Text)
+    created_by: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    expiry_alerted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (UniqueConstraint("host_group", "issued_at"),)
 
 
 class KevEntry(Base):

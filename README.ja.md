@@ -161,6 +161,7 @@ API は `/v1` 配下に namespaced されています。`.env` に `API_TOKEN` �
 
 - policy の `kev_action` の既定値は `notify` です。`apply` にすると、露出したオンラインのホストがあれば、予定外でも直ちに `window_duration_minutes` の緊急枠を開きます (24 時間に 1 回まで)。緊急枠で適用するのは露出ホストだけです。直近の適用が成功しても露出が残り、再起動待ちでもないホスト (修正版が `scope` の対象外のリポジトリにある場合など) は、新しい CVE が現れるまで緊急枠の対象にしません (通常の枠では引き続き適用します)。`scope`・`restart_services`・`reboot` は policy の設定どおりなので、`reboot=if_required` では時刻を問わず再起動することがあります。ring、同時実行数、失敗上限、`FLEET_ACTIONS_ENABLED` は通常どおり有効です。
 - 取得は `KEV_SYNC_ENABLED` (既定 `true`) と `KEV_SYNC_INTERVAL_SECONDS` (既定 21600、3600 以上) で設定します。初回は 300 件ずつ照会するため数時間かかり、終わるまで一覧は不完全です。取得元が 48 時間成功していないと、ダッシュボードに警告が出ます。取得を無効にすると KEV データは off と表示され、露出の判定には取得済みのデータだけを使います。
+- 許可書を要求するホストでは、`"windows": null` のルールが許可する場合にのみ緊急 task を実行できます (policy が再起動する場合は `reboot` も含めてください)。そのルールがないと task が失敗し、失敗上限で policy が停止します。
 - 更新手順: `alembic upgrade head` を実行し、`intel` サービスを起動して、Linux の agent を入れ直してください (`agent/install.sh`)。新しい agent はソースパッケージと CVE 番号を報告します。古い agent は、パッケージ名とソースパッケージ名が一致する場合しか照合できません。
 
 次は検出できません。0 件は安全の証明ではありません。
@@ -190,9 +191,75 @@ Set-ExecutionPolicy -Scope Process Bypass
 - `sysprep` せずに複製した仮想マシンは machine id が同じになり、2 台目の登録は拒否されます (409)。
 - 本番で使う前に、使い捨ての仮想マシンで `agent\windows\verify.ps1` を実行してください (既定は読み取りのみ。`-Apply [-Reboot]` は更新を適用し、再起動後は `-Resume`)。Windows Sandbox は使えません。
 
+### 運用者の署名付き許可書
+
+タワーを制御できる者は、ホストをいつ更新し再起動するかも制御できます。許可書はそれを制限します。タワーから到達できないマシンで、あるグループのホストが何を・いつ実行してよいかに署名すると、公開鍵を登録したホストはそれ以外をすべて拒否します。鍵を登録していないホストの動作はこれまでと変わりません。
+
+**更新手順はタワーが先です** (`alembic upgrade head` を実行して `api` と `fleet` を再起動)。次に agent を入れ直し、最後に鍵を登録します。許可書を要求する agent は、許可書を送れない古いタワーからの変更をすべて拒否します。古い agent は許可書を無視します。どのホストが強制しているかは、ダッシュボードの Grant 列で確認できます。
+
+1. オフラインのマシン (Python 3.8 以上と `openssl` がある Linux などの POSIX 環境。`scripts/operator_sign.py` と `agent/watchtower_agent.py` を同じ配置でコピー) で、鍵を一度だけ作成します。パスフレーズは `openssl` が尋ねます。`operator.pem` はタワーにもリポジトリにも置かないでください。
+2. ルールを書いて署名します。
+
+```json
+[
+  {"actions": ["apply_patches", "restart_services"], "scope": "security", "windows": null},
+  {"actions": ["apply_patches", "restart_services", "reboot"], "scope": "all",
+   "windows": [{"days": [5], "start_minute": 120, "duration_minutes": 180}]}
+]
+```
+
+```bash
+python3 scripts/operator_sign.py keygen --private operator.pem --public operator-key.json
+python3 scripts/operator_sign.py grant --private operator.pem --rules rules.json \
+  --group web --days 180 --out grant.json
+python3 scripts/operator_sign.py show --public operator-key.json grant.json
+```
+
+- `actions`: `apply_patches`、`restart_services`、`reboot`。`scope`: `security` または `all`。全体の更新には、`apply_patches` と `all` を持つルールが開いている必要があります。
+- `windows`: `null` は常時、それ以外は **UTC** の枠を 20 個まで指定します。`days` は 0 (月) から 6 (日) で、枠が始まる曜日を表します。枠は日をまたげます。
+- ルールは足し合わせです。ある操作は、それを含むいずれかのルールが開いている間だけ許可されます。ルールは 20 個まで、`--group` は 50 個まで、`--days` は最大 400 です。
+- Arch、openSUSE Tumbleweed、Alpine では `security` の更新が全体の更新になるため (上記参照)、`security` のルールはそれを許可します。
+
+3. `operator-key.json` を信頼できる経路 (タワー経由ではなく) で各ホストに届け、許可書が指定すべきグループと一緒に登録します。グループはタワー上のそのホストのグループと同じにしてください (新規のホストでは通常どおり `--server-url` / `-ServerUrl` も指定します)。
+
+   ```bash
+   sudo agent/install.sh --operator-key operator-key.json --grant-group web
+   ```
+
+   ```powershell
+   .\install.ps1 -OperatorKey .\operator-key.json -GrantGroup web
+   ```
+
+   導入済みのホストでは他の設定は保持されます。許可書の要求をやめるには、agent の `config.json` から `operator_keys` と `grant_group` を削除してください。鍵が不正な場合やグループがない場合、agent はエラーで停止します。
+
+4. 許可書をアップロードします (admin token)。一覧は `GET /v1/operator-grants` です。
+
+```bash
+curl -sS -X POST https://tower.example.com/v1/operator-grants \
+  -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
+  --data-binary @grant.json
+```
+
+タワーは構造だけを確認し、**署名は検証しません**。アップロードが受理されても全ホストが拒否することがあるため、task の結果を確認してください。各 task には、ホストのグループの最新の許可書が付きます。その許可書の期限が 14 日以内になり、要求するホストがグループにある場合、タワーは一度だけ通知します。新しい許可書に署名してアップロードすれば更新できます。
+
+agent は、更新の適用、サービスの再起動、OS の再起動のそれぞれの直前に、許可書が有効でルールが今開いていることを確認します。許可されない task は `no valid operator grant: ...` で失敗し、policy の失敗上限に数えられるため、policy の枠 (と `run-now`) は署名した枠の中に収めてください。長い更新の途中で枠が閉じた場合、更新は最後まで実行し、サービスや OS の再起動は行わずに task の結果へ記録します。inventory の更新に許可書は不要です。
+
+**鍵の交換**: 新旧の modulus を 1 つの鍵ファイルに並べ (`{"operator_keys": ["...", "..."]}`、5 個まで)、全ホストに登録します。新しい鍵で署名してアップロードした後、新しい鍵だけのファイルを登録します。紛失・盗難された鍵は、ホスト側でしか削除できません。
+
+**失効**: ルールを `[]` にした許可書に署名してアップロードします。ホストがそれを知るのは task と一緒に受け取ったときです (届けるには `restart_services` task を登録します。task が失敗すれば届いた確認になります)。以後、それより古い許可書はすべて拒否します。乗っ取られたタワーは失効を単に配らないことができ、その場合は古い許可書の期限切れか、ホストから鍵を削除することでしか止まりません。期限は許容できる長さにしてください。
+
+防げること: タワーが侵害されたり admin token が盗まれたりしても、署名した範囲を超える更新・サービス再起動・OS 再起動はできません。防げないこと:
+
+- 署名したルールの範囲内の操作 (枠内でのタイミングの選択、task の繰り返しなど)
+- タワーが task や許可書を配らないこと、ホストの報告内容を読むこと
+- 新しい許可書をまだ見ていないホストに、有効期限内の古い許可書を渡すこと
+- パッケージリポジトリの内容、ホストの root、署名に使うマシンや鍵の侵害
+
+受容している制限: ホストは見た中で最新の許可書を state ファイルに記録するため、そのファイルを失うか agent をアンインストールすると、期限内の古い許可書が再び受理されます。ホストの時計は信頼します (1 日より先の日付の許可書は拒否します)。
+
 ### 制限
 
-メンテナンスウィンドウは UTC のみです。更新のロールバックはありません。task に署名はなく、完全性は TLS とタワーのデータベースに依存します。後続の ring には、カナリアで検証した版より新しい版が届くことがあります。agent 自身の自動更新はありません。
+メンテナンスウィンドウは UTC のみです。更新のロールバックはありません。task に署名はなく、完全性は TLS とタワーのデータベースに依存します。task にできることの上限は、運用者の署名付き許可書で定められます。後続の ring には、カナリアで検証した版より新しい版が届くことがあります。agent 自身の自動更新はありません。
 
 ## ローカルチェック
 

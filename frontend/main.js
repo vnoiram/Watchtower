@@ -3423,6 +3423,12 @@ function fleetTime(value) {
   return value ? formatDateTime(value) : "-";
 }
 
+// The tower picks grants by its own group, the host accepts them by its configured one.
+function fleetGrant(host) {
+  if (!host.grant_group) return "-";
+  return host.grant_group === host.host_group ? host.grant_group : `${host.grant_group} (group mismatch!)`;
+}
+
 // A successful task can still need attention: the agent may have held back a reboot.
 function fleetTaskNote(task) {
   const skipped = task.result?.reboot_skipped;
@@ -3479,7 +3485,7 @@ async function loadFleet() {
     renderFleetSummary(summary);
     renderFleetRows(
       fleetHosts,
-      8,
+      9,
       hosts.items.map((host) => [
         host.hostname,
         `${host.host_group} / ${host.ring}`,
@@ -3488,6 +3494,7 @@ async function loadFleet() {
         `${host.security_updates} / ${host.pending_updates}`,
         host.reboot_required ? "required" : "-",
         host.kev_count || "-",
+        fleetGrant(host),
         fleetTime(host.last_seen_at),
       ]),
       "No hosts enrolled",
@@ -3519,7 +3526,7 @@ async function loadFleet() {
     );
   } catch (error) {
     fleetSummary.innerHTML = "";
-    renderFleetRows(fleetHosts, 8, [], `Unable to load fleet hosts: ${error.message}`);
+    renderFleetRows(fleetHosts, 9, [], `Unable to load fleet hosts: ${error.message}`);
     renderFleetRows(fleetPolicies, 6, [], "Unable to load patch policies");
     renderFleetRows(fleetTasks, 5, [], "Unable to load fleet tasks");
   }

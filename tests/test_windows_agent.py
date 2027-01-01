@@ -23,9 +23,11 @@ import uvicorn
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from agent import watchtower_agent
 from api.app.config import Settings, get_settings
 from api.app.database import Base, get_db
 from api.app.main import app
+from scripts import operator_sign
 
 TESTS = Path(__file__).resolve().parent / "windows"
 PWSH = shlex.split(os.environ.get("WATCHTOWER_PWSH", "")) or [
@@ -174,3 +176,35 @@ def test_agent_against_the_real_tower(tower):
     )
     # A skipped contract file would also exit 0.
     assert "Skipped: 0" in output, output[-4000:]
+
+
+@pytest.mark.skipif(not shutil.which("openssl"), reason="openssl is not available")
+def test_documents_of_the_signing_tool_are_accepted_by_both_agents(tmp_path):
+    key, out = tmp_path / "operator.pem", tmp_path / "grant.json"
+    subprocess.run(
+        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072"]
+        + ["-out", str(key)],
+        check=True,
+        capture_output=True,
+    )
+    public = operator_sign.modulus_of(str(key))
+    window = {"days": [0, 6], "start_minute": 1439, "duration_minutes": 1440}
+    rules = [
+        {"actions": ["apply_patches"], "scope": "security", "windows": None},
+        {"actions": ["reboot"], "scope": "all", "windows": [window]},
+    ]
+    (tmp_path / "rules.json").write_text(json.dumps(rules))
+    arguments = ["grant", "--private", str(key), "--rules", str(tmp_path / "rules.json")]
+    # ASCII escapes in the payload must decode the same way on both sides.
+    arguments += ["--group", "web", "--group", "b\u00fcro", "--days", "400", "--out", str(out)]
+    assert operator_sign.main(arguments) == 0
+    document = out.read_text().strip()
+    expected = watchtower_agent.open_grant(json.loads(document), [public])
+    module = TESTS.parents[1] / "agent/windows/WatchtowerAgent.psm1"
+    result = run_pwsh(
+        f"Import-Module '{module}' -DisableNameChecking; "
+        f"$d = ConvertFrom-WtJson '{document}'; "
+        f"ConvertTo-WtJson (Open-WtGrant -Document $d -Keys @('{public}'))"
+    )
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+    assert json.loads(result.stdout) == expected
